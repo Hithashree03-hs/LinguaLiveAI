@@ -869,6 +869,15 @@ class StreamingTranscriptionSession:
         with self._data_lock:
             return len(self._raw_stream) > self._decoded_raw_len
 
+    def finalization_audio_progress(self) -> tuple[int, int, float]:
+        """Return safe byte and duration counters for finalization diagnostics."""
+        with self._data_lock:
+            return (
+                len(self._raw_stream),
+                self._decoded_raw_len,
+                float(self._pcm.size) / float(TARGET_SAMPLE_RATE),
+            )
+
     def should_decode_accumulated_audio(self) -> bool:
         """Throttle growing-container reparses while keeping all bytes for final decode."""
         with self._data_lock:
@@ -940,12 +949,23 @@ class StreamingTranscriptionSession:
 
     def decode_accumulated_audio(self, is_final: bool = False) -> float:
         """Decode accumulated container bytes into 16kHz mono float32 PCM (skipping if unchanged)."""
+        decode_started = time.perf_counter()
         with self._decode_lock:
             with self._data_lock:
                 if not self._raw_stream:
                     return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
                 raw_len = len(self._raw_stream)
-                if raw_len == self._decoded_raw_len and (not is_final or self._decoded_final):
+                if raw_len == self._decoded_raw_len:
+                    # The decoder receives identical bytes and its final flag only changes
+                    # error handling, not frame/resampler flushing. Mark the buffer final
+                    # without reparsing the entire WebM/Opus stream on Stop.
+                    if is_final:
+                        self._decoded_final = True
+                        logger.info(
+                            "Speech finalization decode skipped: raw_bytes=%d audio_seconds=%.2f reason=unchanged_buffer",
+                            raw_len,
+                            float(self._pcm.size) / float(TARGET_SAMPLE_RATE),
+                        )
                     return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
                 raw_snapshot = bytes(self._raw_stream)
 
@@ -959,7 +979,15 @@ class StreamingTranscriptionSession:
                 self._last_decode_monotonic = time.monotonic()
                 if is_final:
                     self._decoded_final = True
-                return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
+                audio_seconds = float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
+            if is_final:
+                logger.info(
+                    "Speech finalization decode complete: raw_bytes=%d audio_seconds=%.2f elapsed_ms=%.1f",
+                    raw_len,
+                    audio_seconds,
+                    (time.perf_counter() - decode_started) * 1000.0,
+                )
+            return audio_seconds
 
     def should_run_inference(self) -> bool:
         """Return True when enough new audio has arrived to justify a Whisper pass."""
@@ -1040,6 +1068,8 @@ class StreamingTranscriptionSession:
         """
         self._inferring = True
         word_timestamps_rel: list[tuple[float, float, str]] = []
+        final_transcribe_started: float | None = None
+        final_transcribe_completed = False
         try:
             self.decode_accumulated_audio(is_final=is_final)
             with self._data_lock:
@@ -1087,9 +1117,19 @@ class StreamingTranscriptionSession:
             if self._supports_word_ts_kw and not is_final and window_dur > 20.0:
                 transcribe_kwargs["word_timestamps_out"] = word_timestamps_rel
 
+            if is_final:
+                final_transcribe_started = time.perf_counter()
             seg_tuples, detected_lang, lang_prob = self.engine.transcribe_window(**transcribe_kwargs)
+            final_transcribe_completed = True
         finally:
             self._inferring = False
+            if is_final and final_transcribe_started is not None:
+                logger.info(
+                    "Speech finalization Whisper pass finished: audio_seconds=%.2f elapsed_ms=%.1f completed=%s",
+                    window_dur,
+                    (time.perf_counter() - final_transcribe_started) * 1000.0,
+                    final_transcribe_completed,
+                )
 
         self.last_transcribed_audio_sec = total_sec
 

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from dataclasses import asdict
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect, status
@@ -270,11 +271,13 @@ async def websocket_transcribe(
                 disconnect_event.set()
                 return False
 
+    stop_received_monotonic: float | None = None
+
     async def emit_final_fallback(
         error_code: str = "finalization_failed",
         error_message: str = "Final transcription could not be completed.",
-    ) -> None:
-        await safe_send(
+    ) -> bool:
+        return await safe_send(
             build_final_fallback_payload(
                 session=session,
                 error_code=error_code,
@@ -292,10 +295,28 @@ async def websocket_transcribe(
                     break
 
                 if stop_event.is_set():
+                    worker_started = time.monotonic()
+                    raw_bytes, decoded_bytes, audio_seconds = session.finalization_audio_progress()
+                    queue_wait_ms = (
+                        (worker_started - stop_received_monotonic) * 1000.0
+                        if stop_received_monotonic is not None
+                        else 0.0
+                    )
+                    logger.info(
+                        "WebSocket finalization worker started user=%s stop_queue_wait_ms=%.1f raw_bytes=%d decoded_bytes=%d pending_bytes=%d audio_seconds=%.2f",
+                        user_id_str,
+                        queue_wait_ms,
+                        raw_bytes,
+                        decoded_bytes,
+                        max(0, raw_bytes - decoded_bytes),
+                        audio_seconds,
+                    )
                     if not await safe_send({"type": "status", "status": "finalizing"}):
                         break
                     error_code: str | None = None
                     error_message: str | None = None
+                    final_update: TranscriptStateUpdate | None = None
+                    process_started = time.perf_counter()
                     try:
                         final_update = await loop.run_in_executor(
                             speech_engine.get_executor(),
@@ -321,16 +342,38 @@ async def websocket_transcribe(
                                 "message": error_message,
                             }
                         )
-                        final_update = None
+                    process_elapsed_ms = (time.perf_counter() - process_started) * 1000.0
+                    raw_bytes, decoded_bytes, audio_seconds = session.finalization_audio_progress()
+                    logger.info(
+                        "WebSocket finalization processing complete user=%s elapsed_ms=%.1f raw_bytes=%d decoded_bytes=%d pending_bytes=%d audio_seconds=%.2f has_transcript=%s",
+                        user_id_str,
+                        process_elapsed_ms,
+                        raw_bytes,
+                        decoded_bytes,
+                        max(0, raw_bytes - decoded_bytes),
+                        audio_seconds,
+                        bool(final_update and final_update.full_text.strip()),
+                    )
 
+                    response_started = time.perf_counter()
                     if final_update is None:
-                        await emit_final_fallback(
+                        response_sent = await emit_final_fallback(
                             error_code=error_code or "finalization_failed",
                             error_message=error_message
                             or "Final transcription could not be completed.",
                         )
                     else:
-                        await safe_send(_serialize_update(final_update, "final"))
+                        response_sent = await safe_send(_serialize_update(final_update, "final"))
+                    logger.info(
+                        "WebSocket finalization response sent user=%s response_type=%s sent=%s send_ms=%.1f stop_to_response_ms=%.1f",
+                        user_id_str,
+                        "final" if final_update is not None else "fallback",
+                        response_sent,
+                        (time.perf_counter() - response_started) * 1000.0,
+                        (time.monotonic() - stop_received_monotonic) * 1000.0
+                        if stop_received_monotonic is not None
+                        else 0.0,
+                    )
                     break
 
                 if pause_flush_event.is_set():
@@ -580,6 +623,16 @@ async def websocket_transcribe(
 
                 elif action == "stop":
                     session.is_paused = False
+                    stop_received_monotonic = time.monotonic()
+                    raw_bytes, decoded_bytes, audio_seconds = session.finalization_audio_progress()
+                    logger.info(
+                        "WebSocket stop received user=%s raw_bytes=%d decoded_bytes=%d pending_bytes=%d audio_seconds=%.2f",
+                        user_id_str,
+                        raw_bytes,
+                        decoded_bytes,
+                        max(0, raw_bytes - decoded_bytes),
+                        audio_seconds,
+                    )
                     stop_event.set()
                     infer_event.set()
 

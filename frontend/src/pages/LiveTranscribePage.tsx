@@ -120,6 +120,11 @@ export function LiveTranscribePage() {
   const reconnectTimerRef = useRef<number | null>(null)
   const finalizeFallbackRef = useRef<number | null>(null)
   const finalizationTimeoutHandlerRef = useRef<(() => void) | null>(null)
+  const finalizationTimingRef = useRef<{
+    clickedAt: number
+    recorderStoppedAt: number | null
+    stopSentAt: number | null
+  } | null>(null)
   const manualStopRef = useRef(false)
   const transcriptEndRef = useRef<HTMLDivElement | null>(null)
 
@@ -440,6 +445,23 @@ export function LiveTranscribePage() {
             setLanguageConfidence(msg.language_probability)
           }
         } else if (msg.type === 'final') {
+          const timing = finalizationTimingRef.current
+          if (timing) {
+            const finalAt = performance.now()
+            console.info('[transcription] finalization timing (ms)', {
+              clickToRecorderStop: timing.recorderStoppedAt === null
+                ? null
+                : Math.round(timing.recorderStoppedAt - timing.clickedAt),
+              clickToStopSent: timing.stopSentAt === null
+                ? null
+                : Math.round(timing.stopSentAt - timing.clickedAt),
+              stopSentToFinal: timing.stopSentAt === null
+                ? null
+                : Math.round(finalAt - timing.stopSentAt),
+              clickToFinal: Math.round(finalAt - timing.clickedAt),
+            })
+            finalizationTimingRef.current = null
+          }
           if (finalizeFallbackRef.current !== null) {
             window.clearTimeout(finalizeFallbackRef.current)
             finalizeFallbackRef.current = null
@@ -584,6 +606,7 @@ export function LiveTranscribePage() {
     pendingChunksRef.current = []
     clientRequestIdRef.current = crypto.randomUUID()
     manualStopRef.current = false
+    finalizationTimingRef.current = null
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setErrorMessage(
@@ -677,6 +700,11 @@ export function LiveTranscribePage() {
 
   const handleStop = () => {
     if (status !== 'recording' && status !== 'paused' && status !== 'connecting') return
+    finalizationTimingRef.current = {
+      clickedAt: performance.now(),
+      recorderStoppedAt: null,
+      stopSentAt: null,
+    }
     manualStopRef.current = true
     pauseTimerLoop()
     setStatus('finalizing')
@@ -687,8 +715,27 @@ export function LiveTranscribePage() {
       await flushPendingChunks()
       const ws = wsRef.current
       if (ws && ws.readyState === WebSocket.OPEN) {
+        const timing = finalizationTimingRef.current
+        if (timing) timing.stopSentAt = performance.now()
         ws.send(JSON.stringify({ type: 'stop' }))
         finalizationTimeoutHandlerRef.current = () => {
+          const timing = finalizationTimingRef.current
+          if (timing) {
+            const timeoutAt = performance.now()
+            console.warn('[transcription] finalization watchdog timing (ms)', {
+              clickToRecorderStop: timing.recorderStoppedAt === null
+                ? null
+                : Math.round(timing.recorderStoppedAt - timing.clickedAt),
+              clickToStopSent: timing.stopSentAt === null
+                ? null
+                : Math.round(timing.stopSentAt - timing.clickedAt),
+              stopSentToTimeout: timing.stopSentAt === null
+                ? null
+                : Math.round(timeoutAt - timing.stopSentAt),
+              clickToTimeout: Math.round(timeoutAt - timing.clickedAt),
+            })
+            finalizationTimingRef.current = null
+          }
           setServerProcessing(false)
           const mergedText = [confirmedTextRef.current.trim(), interimTextRef.current.trim()]
             .filter(Boolean)
@@ -735,11 +782,15 @@ export function LiveTranscribePage() {
       const originalOnStop = recorder.onstop
       recorder.onstop = async (evt) => {
         if (originalOnStop) originalOnStop.call(recorder, evt)
+        const timing = finalizationTimingRef.current
+        if (timing) timing.recorderStoppedAt = performance.now()
         stopMediaHardware()
         await sendStopAndFinalize()
       }
       recorder.stop()
     } else {
+      const timing = finalizationTimingRef.current
+      if (timing) timing.recorderStoppedAt = performance.now()
       stopMediaHardware()
       void sendStopAndFinalize()
     }

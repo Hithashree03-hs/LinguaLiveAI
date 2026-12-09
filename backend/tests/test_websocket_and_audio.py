@@ -1150,6 +1150,32 @@ def test_stream_audio_decode_is_throttled_and_final_decode_flushes_tail(
     assert decode_calls[-1] == (first_chunk + second_chunk + final_tail, True)
 
 
+def test_final_decode_skips_reparsing_an_unchanged_audio_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logic test: Stop marks already-decoded bytes final without a duplicate container decode."""
+    from app.services import speech_service
+
+    decode_calls: list[tuple[bytes, bool]] = []
+
+    def fake_decode(raw_bytes: bytes, is_final: bool = False) -> np.ndarray:
+        decode_calls.append((raw_bytes, is_final))
+        return np.full(3 * 16000, 0.05, dtype=np.float32)
+
+    monkeypatch.setattr(speech_service, "decode_audio_bytes_to_pcm16k", fake_decode)
+    session = StreamingTranscriptionSession(language_hint="auto")
+    raw_audio = b"complete-container-buffer"
+    session.append_audio_chunk(raw_audio)
+
+    session.decode_accumulated_audio(is_final=False)
+    assert len(decode_calls) == 1
+    assert session.decode_accumulated_audio(is_final=True) == pytest.approx(3.0)
+
+    assert decode_calls == [(raw_audio, False)]
+    assert session._decoded_final is True
+    assert session.finalization_audio_progress() == (len(raw_audio), len(raw_audio), 3.0)
+
+
 def test_final_mixed_audio_tail_keeps_hindi_script_without_duplicate_words(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2005,6 +2031,73 @@ def test_websocket_skips_redundant_decode_while_inferring_and_finalizes_tail(
         assert decodes_during_busy_start + 1 <= decode_calls["count"] <= decodes_during_busy_start + 2
 
 
+def test_websocket_finalizes_transcript_when_live_audio_was_already_decoded(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Final output still runs Whisper, while unchanged audio is not decoded a second time."""
+    from app.api.routes import ws as ws_module
+    from app.services import speech_service
+
+    _, token_data = register_and_get_headers(client, email="wsfinalfast@example.com")
+    token = token_data["access_token"]
+
+    decode_calls = {"count": 0}
+    real_decoder = speech_service.decode_audio_bytes_to_pcm16k
+
+    def counting_decoder(raw_bytes: bytes, is_final: bool = False):
+        decode_calls["count"] += 1
+        return real_decoder(raw_bytes, is_final=is_final)
+
+    monkeypatch.setattr(speech_service, "decode_audio_bytes_to_pcm16k", counting_decoder)
+
+    inference_calls: list[bool] = []
+
+    def controlled_transcribe(
+        audio_pcm,
+        language_hint=None,
+        initial_prompt=None,
+        beam_size=1,
+        allow_vad_fallback: bool = False,
+        session_prior_lang: str | None = None,
+    ):
+        inference_calls.append(allow_vad_fallback)
+        return [(0.1, 2.8, "Good morning from live transcription.")], "en", 0.96
+
+    monkeypatch.setattr(ws_module.speech_engine, "transcribe_window", controlled_transcribe)
+    webm_bytes = _build_webm_opus_bytes(duration_sec=3.4, silent=False)
+
+    with client.websocket_connect("/api/ws/transcribe") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_bytes(webm_bytes)
+
+        update_msg = None
+        for _ in range(5):
+            msg = ws.receive_json()
+            if msg.get("type") == "transcript_update":
+                update_msg = msg
+                break
+        assert update_msg is not None
+        assert update_msg["transcript"] == "Good morning from live transcription."
+
+        ws.send_json({"type": "stop"})
+        final_msg = None
+        for _ in range(5):
+            msg = ws.receive_json()
+            if msg.get("type") == "final":
+                final_msg = msg
+                break
+
+    assert final_msg is not None
+    assert final_msg["is_final"] is True
+    assert final_msg["transcript"] == "Good morning from live transcription."
+    # Keep the stronger final Whisper pass for transcription quality; skip only the
+    # deterministic, unchanged-byte PyAV container decode.
+    assert inference_calls == [False, True]
+    assert decode_calls["count"] == 1
+
+
 def test_build_final_fallback_payload_merges_and_deduplicates_safely() -> None:
     from app.api.routes.ws import build_final_fallback_payload
 
@@ -2196,6 +2289,9 @@ def test_websocket_finalization_exception_preserves_interim_without_duplication(
             msg = ws.receive_json()
             if msg.get("type") == "transcript_update" and msg.get("confirmed_text") == "Alpha beta":
                 break
+        # Leave one encoded byte pending so the final decoder must process the
+        # unprocessed tail and exercise the decode-error fallback.
+        ws.send_bytes(b"\x00")
         ws.send_json({"type": "stop"})
 
         decode_err = None
