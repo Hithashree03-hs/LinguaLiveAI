@@ -368,3 +368,62 @@ def test_websocket_disconnect_during_finalization_does_not_crash(
         # Client closes immediately before slow_transcribe finishes and sends final
 
 
+def test_transcribe_window_vad_threshold_and_fallback_retry() -> None:
+    """
+    Verify:
+    1) Non-silent audio stripped completely by VAD (duration_after_vad == 0.0) retries once without VAD.
+    2) Genuinely silent audio returns early without invoking Whisper or retrying.
+    3) Normal VAD pass uses threshold=0.3 and does not run a second pass when audio survives VAD.
+    """
+    from types import SimpleNamespace
+    from app.services.speech_service import SpeechEngine
+
+    class RecordingFakeModel:
+        def __init__(self, strip_vad: bool = False) -> None:
+            self.calls: list[dict] = []
+            self.strip_vad = strip_vad
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.calls.append(kwargs)
+            if self.strip_vad and kwargs.get("vad_filter"):
+                return [], SimpleNamespace(language="en", language_probability=0.45, duration_after_vad=0.0)
+            seg = SimpleNamespace(start=0.0, end=1.2, text=" Hello Render test")
+            return [seg], SimpleNamespace(language="en", language_probability=0.92, duration_after_vad=1.2)
+
+    # 1. Genuinely silent audio does not invoke model or retry
+    silent_engine = SpeechEngine()
+    silent_model = RecordingFakeModel(strip_vad=True)
+    silent_engine._model = silent_model  # type: ignore[assignment]
+    segs, lang, prob = silent_engine.transcribe_window(np.zeros(16000, dtype=np.float32))
+    assert segs == []
+    assert lang == "unknown"
+    assert prob == 0.0
+    assert len(silent_model.calls) == 0
+
+    # 2. Non-silent audio completely removed by VAD retries once with vad_filter=False
+    fallback_engine = SpeechEngine()
+    fallback_model = RecordingFakeModel(strip_vad=True)
+    fallback_engine._model = fallback_model  # type: ignore[assignment]
+    audible_pcm = (0.05 * np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 1.5, 24000))).astype(np.float32)
+    segs, lang, prob = fallback_engine.transcribe_window(audible_pcm)
+    assert len(fallback_model.calls) == 2
+    assert fallback_model.calls[0]["vad_filter"] is True
+    assert fallback_model.calls[0]["vad_parameters"] == {
+        "threshold": 0.3,
+        "min_silence_duration_ms": 400,
+        "speech_pad_ms": 300,
+    }
+    assert fallback_model.calls[1]["vad_filter"] is False
+    assert segs == [(0.0, 1.2, "Hello Render test")]
+    assert lang == "en"
+
+    # 3. Normal non-silent audio with surviving VAD does NOT retry
+    normal_engine = SpeechEngine()
+    normal_model = RecordingFakeModel(strip_vad=False)
+    normal_engine._model = normal_model  # type: ignore[assignment]
+    segs, lang, prob = normal_engine.transcribe_window(audible_pcm)
+    assert len(normal_model.calls) == 1
+    assert normal_model.calls[0]["vad_filter"] is True
+    assert segs == [(0.0, 1.2, "Hello Render test")]
+
+

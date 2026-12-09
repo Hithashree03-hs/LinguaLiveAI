@@ -182,34 +182,67 @@ class SpeechEngine:
         )
 
         model = self.get_model()
-        with self._infer_lock:
-            segments_iter, info = model.transcribe(
-                audio_pcm,
-                task="transcribe",
-                language=lang_arg,
-                beam_size=beam_size,
-                best_of=1 if beam_size <= 1 else 2,
-                vad_filter=True,
-                vad_parameters={
-                    "min_silence_duration_ms": 350,
-                    "speech_pad_ms": 200,
-                },
-                word_timestamps=False,
-                condition_on_previous_text=True,
-                initial_prompt=prompt_arg,
-                no_speech_threshold=0.6,
-                log_prob_threshold=-1.0,
-            )
+        original_duration = round(float(audio_pcm.size) / float(TARGET_SAMPLE_RATE), 2)
+        vad_params = {
+            "threshold": 0.3,
+            "min_silence_duration_ms": 400,
+            "speech_pad_ms": 300,
+        }
 
-            segment_tuples: list[tuple[float, float, str]] = []
+        def _run_transcribe(use_vad: bool) -> tuple[list[tuple[float, float, str]], str, float, float | None]:
+            kwargs = {
+                "task": "transcribe",
+                "language": lang_arg,
+                "beam_size": beam_size,
+                "best_of": 1 if beam_size <= 1 else 2,
+                "vad_filter": use_vad,
+                "word_timestamps": False,
+                "condition_on_previous_text": True,
+                "initial_prompt": prompt_arg,
+                "no_speech_threshold": 0.6,
+                "log_prob_threshold": -1.0,
+            }
+            if use_vad:
+                kwargs["vad_parameters"] = vad_params
+
+            segments_iter, info = model.transcribe(audio_pcm, **kwargs)
+            collected: list[tuple[float, float, str]] = []
             for seg in segments_iter:
                 seg_text = (seg.text or "").strip()
                 if not seg_text:
                     continue
-                segment_tuples.append((float(seg.start), float(seg.end), seg_text))
+                collected.append((float(seg.start), float(seg.end), seg_text))
 
-        detected_lang = getattr(info, "language", None) or "unknown"
-        lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+            lang = getattr(info, "language", None) or "unknown"
+            prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+            dur_after_vad = getattr(info, "duration_after_vad", None)
+            dur_after_vad_val = round(float(dur_after_vad), 2) if dur_after_vad is not None else None
+            logger.info(
+                "Whisper pass (vad=%s): audio_dur=%.2fs duration_after_vad=%s segments=%d lang=%s (%.2f)",
+                use_vad,
+                original_duration,
+                f"{dur_after_vad_val:.2f}s" if dur_after_vad_val is not None else "n/a",
+                len(collected),
+                lang,
+                prob,
+            )
+            return collected, lang, prob, dur_after_vad_val
+
+        with self._infer_lock:
+            segment_tuples, detected_lang, lang_prob, duration_after_vad = _run_transcribe(True)
+
+            # If non-silent audio was completely stripped by VAD, retry once without VAD
+            if (
+                not segment_tuples
+                and duration_after_vad is not None
+                and duration_after_vad <= 0.0
+            ):
+                logger.info(
+                    "VAD removed all non-silent audio (%.2fs); retrying once without VAD.",
+                    original_duration,
+                )
+                segment_tuples, detected_lang, lang_prob, _ = _run_transcribe(False)
+
         return segment_tuples, detected_lang, lang_prob
 
 

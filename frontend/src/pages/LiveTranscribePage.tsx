@@ -36,6 +36,8 @@ type RecordingStatus =
 
 type SocketStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
 
+const FINALIZATION_TIMEOUT_MS = 60000
+
 const PREFERRED_MIME_TYPES = [
   'audio/webm;codecs=opus',
   'audio/webm',
@@ -428,6 +430,33 @@ export function LiveTranscribePage() {
         }
 
         const currentStatus = statusRef.current
+        if (currentStatus === 'finalizing') {
+          if (finalizeFallbackRef.current !== null) {
+            window.clearTimeout(finalizeFallbackRef.current)
+            finalizeFallbackRef.current = null
+          }
+          setServerProcessing(false)
+          const mergedText = [confirmedTextRef.current.trim(), interimTextRef.current.trim()]
+            .filter(Boolean)
+            .join(' ')
+            .trim()
+          setConfirmedText(mergedText)
+          setInterimText('')
+          setSocketStatus('disconnected')
+          if (mergedText) {
+            setErrorMessage(
+              'Connection closed before server finished finalizing tail audio. Captured transcript is preserved below.'
+            )
+            setStatus('completed')
+          } else {
+            setErrorMessage(
+              'Connection closed before the server finished finalizing transcription. Please try again.'
+            )
+            setStatus('error')
+          }
+          return
+        }
+
         if (manualStopRef.current || currentStatus === 'completed' || currentStatus === 'idle') {
           setSocketStatus('disconnected')
           return
@@ -441,21 +470,6 @@ export function LiveTranscribePage() {
           pauseTimerLoop()
           stopMediaHardware()
           setStatus('error')
-          return
-        }
-
-        if (currentStatus === 'finalizing') {
-          if (finalizeFallbackRef.current !== null) {
-            window.clearTimeout(finalizeFallbackRef.current)
-            finalizeFallbackRef.current = null
-          }
-          setServerProcessing(false)
-          setConfirmedText((prev) =>
-            [prev.trim(), interimTextRef.current.trim()].filter(Boolean).join(' ').trim()
-          )
-          setInterimText('')
-          setStatus('completed')
-          setSocketStatus('disconnected')
           return
         }
 
@@ -492,6 +506,7 @@ export function LiveTranscribePage() {
   )
 
   const handleStart = async () => {
+    clearTimers()
     setErrorMessage(null)
     setPermissionDenied(false)
     setSavedRecordId(null)
@@ -613,21 +628,44 @@ export function LiveTranscribePage() {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'stop' }))
         finalizeFallbackRef.current = window.setTimeout(() => {
+          finalizeFallbackRef.current = null
           setServerProcessing(false)
-          setConfirmedText((prev) =>
-            [prev.trim(), interimTextRef.current.trim()].filter(Boolean).join(' ').trim()
-          )
+          const mergedText = [confirmedTextRef.current.trim(), interimTextRef.current.trim()]
+            .filter(Boolean)
+            .join(' ')
+            .trim()
+          setConfirmedText(mergedText)
           setInterimText('')
-          setStatus('completed')
+          if (mergedText) {
+            setErrorMessage(
+              'Transcription is taking too long to finalize on the server. Captured text so far has been preserved below.'
+            )
+            setStatus('completed')
+          } else {
+            setErrorMessage(
+              'Transcription is taking too long to respond on the server. Please try again shortly.'
+            )
+            setStatus('error')
+          }
+          showToast('Transcription finalization timed out.', 'error')
           closeWebSocket()
-        }, 15000)
+        }, FINALIZATION_TIMEOUT_MS)
       } else {
         setServerProcessing(false)
-        setConfirmedText(
-          [confirmedTextRef.current.trim(), interimTextRef.current.trim()].filter(Boolean).join(' ').trim()
-        )
+        const mergedText = [confirmedTextRef.current.trim(), interimTextRef.current.trim()]
+          .filter(Boolean)
+          .join(' ')
+          .trim()
+        setConfirmedText(mergedText)
         setInterimText('')
-        setStatus('completed')
+        if (mergedText) {
+          setStatus('completed')
+        } else {
+          setErrorMessage(
+            'WebSocket disconnected before transcription could be finalized. Please try again.'
+          )
+          setStatus('error')
+        }
       }
     }
 
