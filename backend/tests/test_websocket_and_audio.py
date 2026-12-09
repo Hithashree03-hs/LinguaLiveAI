@@ -450,14 +450,14 @@ def test_transcribe_window_vad_threshold_and_fallback_retry() -> None:
     segs, lang, prob = fallback_engine.transcribe_window(audible_pcm, allow_vad_fallback=True)
     assert len(fallback_model.calls) == 2
     assert fallback_model.calls[0]["vad_filter"] is True
-    assert fallback_model.calls[0]["temperature"] == 0.0
+    assert fallback_model.calls[0]["temperature"] == (0.0, 0.2)
     assert fallback_model.calls[0]["vad_parameters"] == {
         "threshold": 0.3,
         "min_silence_duration_ms": 400,
         "speech_pad_ms": 300,
     }
     assert fallback_model.calls[1]["vad_filter"] is False
-    assert fallback_model.calls[1]["temperature"] == 0.0
+    assert fallback_model.calls[1]["temperature"] == (0.0, 0.2)
     assert segs == [(0.0, 1.2, "Hello Render test")]
     assert lang == "en"
 
@@ -468,7 +468,7 @@ def test_transcribe_window_vad_threshold_and_fallback_retry() -> None:
     segs, lang, prob = normal_engine.transcribe_window(audible_pcm, allow_vad_fallback=True)
     assert len(normal_model.calls) == 1
     assert normal_model.calls[0]["vad_filter"] is True
-    assert normal_model.calls[0]["temperature"] == 0.0
+    assert normal_model.calls[0]["temperature"] == (0.0, 0.2)
     assert segs == [(0.0, 1.2, "Hello Render test")]
 
     # 5. Session caller enables fallback ONLY on final pass
@@ -1198,4 +1198,230 @@ def test_websocket_finalization_exception_preserves_interim_without_duplication(
         assert decode_fallback["status"] == "error"
         assert decode_fallback["code"] == "audio_decode_error"
         assert decode_fallback["transcript"] == "Alpha beta gamma pending"
+
+
+def test_production_multilingual_vad_and_pause_preservation(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.api.routes import ws as ws_module
+    from app.services import speech_service
+    from app.services.audio_decoder import is_audio_effectively_silent
+    from app.services.speech_service import (
+        _HINDI_SCRIPT_ANCHOR,
+        SpeechEngine,
+        resolve_auto_language,
+    )
+
+    # 1. Code-switched Hinglish split mass resolves without discarding speech
+    lang_hg, _, conf_hg = resolve_auto_language(
+        top_lang="en",
+        top_prob=0.33,
+        all_language_probs=[("en", 0.33), ("hi", 0.24), ("ur", 0.05)],
+        audio_duration_sec=2.0,
+    )
+    assert lang_hg == "en"
+    assert conf_hg is True
+
+    # South-Asian cluster (mr + ur + hi) resolves to Hindi ('hi')
+    lang_hi_cluster, _, _ = resolve_auto_language(
+        top_lang="mr",
+        top_prob=0.41,
+        all_language_probs=[("mr", 0.41), ("ur", 0.28), ("hi", 0.14), ("en", 0.05)],
+        audio_duration_sec=2.5,
+    )
+    assert lang_hi_cluster == "hi"
+
+    # 2. Quiet mic speech preceded by long silence is NOT treated as silence
+    quiet_after_silence = np.zeros(int(4.5 * 16000), dtype=np.float32)
+    quiet_after_silence[-4000:] = 0.012
+    assert is_audio_effectively_silent(quiet_after_silence) is False
+    assert is_audio_effectively_silent(np.zeros(16000, dtype=np.float32)) is True
+
+    # 3. Hindi decoding uses Devanagari+English script anchor, safe repetition guards,
+    # unchopped detect_language on brief VAD snippet, and retries when VAD leaves <0.5s
+    class PartialVadAndHindiModel:
+        def __init__(self) -> None:
+            self.detect_lengths: list[int] = []
+            self.transcribe_calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            self.detect_lengths.append(len(audio))
+            return "hi", 0.88, [("hi", 0.88), ("en", 0.06)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            if kwargs.get("vad_filter"):
+                # Simulate VAD stripping most of speech down to 0.25s with 0 segments
+                return [], SimpleNamespace(
+                    language="hi",
+                    language_probability=0.88,
+                    duration_after_vad=0.25,
+                )
+            seg = SimpleNamespace(start=0.0, end=2.0, text="नमस्ते, यह test सही है")
+            return [seg], SimpleNamespace(
+                language="hi",
+                language_probability=0.91,
+                duration_after_vad=2.0,
+            )
+
+    pcm_25s = (0.05 * np.sin(2.0 * np.pi * 300.0 * np.linspace(0, 2.5, 40000))).astype(np.float32)
+    # Brief 0.6s VAD snippet on a 2.5s window -> detect_language receives full 40000 samples
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": 9600}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio[:9600]], [{"start": 0, "end": 9600}]),
+    )
+
+    eng = SpeechEngine()
+    fake_m = PartialVadAndHindiModel()
+    eng._model = fake_m  # type: ignore[assignment]
+    segs, lang, _ = eng.transcribe_window(pcm_25s, language_hint="auto", allow_vad_fallback=True, beam_size=2)
+    assert fake_m.detect_lengths[0] == 40000
+    assert len(fake_m.transcribe_calls) == 2
+    assert fake_m.transcribe_calls[0]["initial_prompt"] == _HINDI_SCRIPT_ANCHOR
+    assert fake_m.transcribe_calls[0]["condition_on_previous_text"] is False
+    assert fake_m.transcribe_calls[0]["no_repeat_ngram_size"] == 6
+    assert fake_m.transcribe_calls[0]["repetition_penalty"] == pytest.approx(1.02)
+    assert fake_m.transcribe_calls[1]["vad_filter"] is False
+    assert lang == "hi"
+    assert segs == [(0.0, 2.0, "नमस्ते, यह test सही है")]
+
+    # 4. Auto-detect final pass uses beam_size=2 and commit backs off 0.12s before tightly touching next segment
+    class BoundaryCheckEngine:
+        def __init__(self) -> None:
+            self.beams: list[int] = []
+            self.calls = 0
+
+        def transcribe_window(
+            self,
+            audio_pcm,
+            language_hint=None,
+            initial_prompt=None,
+            beam_size=1,
+            allow_vad_fallback=False,
+        ):
+            self.calls += 1
+            self.beams.append(beam_size)
+            if not allow_vad_fallback:
+                return [(0.0, 2.0, "the sliding window"), (2.0, 5.0, "must keep running")], "en", 0.9
+            return [(0.0, 2.0, "window must finish.")], "en", 0.95
+
+    b_eng = BoundaryCheckEngine()
+    b_sess = StreamingTranscriptionSession(language_hint="auto", engine=b_eng)  # type: ignore[arg-type]
+    b_sess._pcm = np.ones(int(6.0 * 16000), dtype=np.float32) * 0.05
+    b_sess.process_window(force=True, is_final=False)
+    b_sess.process_window(force=True, is_final=False)
+    assert b_sess.confirmed_text == "the sliding window"
+    assert b_sess.window_start_sec == pytest.approx(1.88)
+    assert b_sess._overlap_retained is True
+    b_fin = b_sess.process_window(force=True, is_final=True)
+    assert b_eng.beams[-1] == 2
+    assert b_fin is not None
+    assert b_fin.full_text == "the sliding window must finish."
+
+    # 5. Late binary chunk arriving after pause is retained so WebM decoding never breaks after resume
+    _, token_data = register_and_get_headers(client, email="wspausechunk@example.com")
+    token = token_data["access_token"]
+
+    monkeypatch.setattr(
+        ws_module.speech_engine,
+        "transcribe_window",
+        lambda audio_pcm, **kwargs: ([(0.0, len(audio_pcm) / 16000.0, "Full unbroken pause stream")], "en", 0.95),
+    )
+
+    webm_bytes = _build_webm_opus_bytes(duration_sec=3.6, silent=False)
+    c1 = webm_bytes[: len(webm_bytes) // 3]
+    c2 = webm_bytes[len(webm_bytes) // 3 : 2 * len(webm_bytes) // 3]
+    c3 = webm_bytes[2 * len(webm_bytes) // 3 :]
+
+    with client.websocket_connect("/api/ws/transcribe") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_bytes(c1)
+        ws.send_json({"type": "pause"})
+        for _ in range(4):
+            msg = ws.receive_json()
+            if msg.get("type") == "status" and msg.get("status") == "paused":
+                break
+        # Simulate late MediaRecorder.pause() chunk arriving while paused
+        ws.send_bytes(c2)
+        ws.send_json({"type": "resume"})
+        assert ws.receive_json() == {"type": "status", "status": "listening"}
+        ws.send_bytes(c3)
+        ws.send_json({"type": "stop"})
+
+        final_msg = None
+        for _ in range(6):
+            msg = ws.receive_json()
+            if msg.get("type") == "final":
+                final_msg = msg
+                break
+        assert final_msg is not None
+        assert final_msg["is_final"] is True
+        assert final_msg["duration"] >= 3.2
+        assert "Full unbroken pause stream" in final_msg["transcript"]
+
+
+def test_hindi_continuity_and_single_span_hinglish_switch() -> None:
+    from app.services.speech_service import resolve_auto_language
+
+    # 1. Established Hindi session resists false English flip on loanword / moderate 'en' score
+    kept_lang, _, _ = resolve_auto_language(
+        top_lang="en",
+        top_prob=0.52,
+        all_language_probs=[("en", 0.52), ("hi", 0.28), ("ur", 0.05)],
+        audio_duration_sec=3.0,
+        session_prior_lang="hi",
+    )
+    assert kept_lang == "hi"
+
+    # Strong pure-English evidence genuinely switches when appropriate
+    switched_lang, _, _ = resolve_auto_language(
+        top_lang="en",
+        top_prob=0.92,
+        all_language_probs=[("en", 0.92), ("hi", 0.02)],
+        audio_duration_sec=3.0,
+        session_prior_lang="hi",
+    )
+    assert switched_lang == "en"
+
+    # 2. Single-span cross-language switch preserves earlier English segment & re-decodes Hindi tail cleanly
+    class SingleSpanHinglishEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe_window(
+            self,
+            audio_pcm,
+            language_hint=None,
+            initial_prompt=None,
+            beam_size=1,
+            allow_vad_fallback=False,
+            session_prior_lang=None,
+        ):
+            self.calls += 1
+            if self.calls == 1:
+                return [(0.0, 2.2, "Please check the deployment logs")], "en", 0.95
+            if self.calls == 2:
+                # Simulate full-window decode transliterating the opener when switched to 'hi'
+                return [(0.0, 6.4, "प्रुवावावी लोग्स क्योंकी अभी दिक्कत है")], "hi", 0.85
+            return [(0.0, 3.8, "क्योंकी अभी दिक्कत है")], "hi", 0.91
+
+    sess = StreamingTranscriptionSession(language_hint="auto", engine=SingleSpanHinglishEngine())  # type: ignore[arg-type]
+    sess._pcm = np.ones(int(2.6 * 16000), dtype=np.float32) * 0.05
+    u1 = sess.process_window(force=True, is_final=False)
+    assert u1 is not None and u1.interim_text == "Please check the deployment logs"
+
+    sess._pcm = np.ones(int(6.5 * 16000), dtype=np.float32) * 0.05
+    u_fin = sess.process_window(force=True, is_final=True)
+    assert u_fin is not None
+    assert u_fin.full_text == "Please check the deployment logs क्योंकी अभी दिक्कत है"
+    assert u_fin.language == "hi-en"
 

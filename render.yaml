@@ -25,12 +25,16 @@ services:
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
         value: "10080"
       - key: WHISPER_MODEL_SIZE
-        value: small
+        value: base
       - key: WHISPER_DEVICE
         value: cpu
       - key: WHISPER_COMPUTE_TYPE
         value: int8
+      - key: WHISPER_CPU_THREADS
+        value: "2"
       - key: WHISPER_PRELOAD_ON_STARTUP
         value: "true"
       - key: WHISPER_CACHE_DIR
         value: /tmp/whisper_models
+      - key: STREAM_INFERENCE_INTERVAL_SEC
+        value: "2.2"

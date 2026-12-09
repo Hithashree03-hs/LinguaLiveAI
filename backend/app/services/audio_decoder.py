@@ -110,9 +110,10 @@ def decode_audio_bytes_to_pcm16k(raw_bytes: bytes, is_final: bool = False) -> np
     return pcm
 
 
-def is_audio_effectively_silent(pcm: np.ndarray, rms_threshold: float = 0.0015) -> bool:
+def is_audio_effectively_silent(pcm: np.ndarray, rms_threshold: float = 0.0012) -> bool:
     """Return True when PCM buffer contains negligible acoustic energy."""
     if pcm.size == 0:
         return True
     rms = float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
-    return rms < rms_threshold
+    peak = float(np.max(np.abs(pcm)))
+    return rms < rms_threshold and peak < 0.005

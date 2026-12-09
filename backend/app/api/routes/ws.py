@@ -479,7 +479,7 @@ async def websocket_transcribe(
             text_payload = message.get("text")
 
             if binary_chunk is not None:
-                if stop_event.is_set() or session.is_paused or session.finalized:
+                if stop_event.is_set() or session.finalized:
                     continue
 
                 try:
@@ -488,6 +488,9 @@ async def websocket_transcribe(
                     await safe_send(
                         {"type": "error", "code": "buffer_limit", "message": str(exc)}
                     )
+                    continue
+
+                if session.is_paused:
                     continue
 
                 if session.current_stream_duration_sec <= 0.0 or not session.is_inferring():

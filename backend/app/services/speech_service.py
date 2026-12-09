@@ -27,10 +27,11 @@ _EDGE_PUNCT_RE = re.compile(
 )
 
 PRIMARY_LANGUAGES = frozenset({"hi", "en"})
-PRIMARY_MIN_CONFIDENCE = 0.42
-PRIMARY_RECOVER_MIN_CONFIDENCE = 0.22
+PRIMARY_MIN_CONFIDENCE = 0.36
+PRIMARY_RECOVER_MIN_CONFIDENCE = 0.20
 OTHER_LANG_MIN_CONFIDENCE = 0.72
 OTHER_LANG_MIN_DURATION_SEC = 2.5
+_HINDI_SCRIPT_ANCHOR = "नमस्ते, हिंदी और English।"
 
 
 @dataclass(slots=True)
@@ -146,14 +147,37 @@ def resolve_auto_language(
     en_prob = prob_map.get("en", 0.0)
     hi_prob = prob_map.get("hi", 0.0)
     ur_prob = prob_map.get("ur", 0.0)
+    mr_prob = prob_map.get("mr", 0.0)
+    ne_prob = prob_map.get("ne", 0.0)
+    # Spoken Hindi/Hindustani often splits softmax mass across ur/mr/ne in tiny/base models
+    hi_cluster_prob = (
+        hi_prob
+        + (0.55 * ur_prob if (hi_prob >= 0.08 or ur_prob >= 0.20) else 0.0)
+        + (0.35 * (mr_prob + ne_prob) if (hi_prob >= 0.06 or (mr_prob + ne_prob) >= 0.25) else 0.0)
+    )
 
     if norm_top in PRIMARY_LANGUAGES:
+        # Preserve Hindi session continuity when English loanwords appear in Hinglish:
+        # only switch an established Hindi session to English on strong English evidence.
+        if (
+            session_prior_lang == "hi"
+            and norm_top == "en"
+            and not (en_prob >= 0.80 and hi_cluster_prob < 0.15)
+            and en_prob < 0.88
+        ):
+            hi_keep_prob = hi_prob if hi_prob >= 0.08 else max(hi_cluster_prob, 0.25)
+            return "hi", hi_keep_prob, False
         if prob >= PRIMARY_MIN_CONFIDENCE:
             return norm_top, prob, True
+        # Code-switched Hinglish splits Whisper mass across hi & en
+        if (en_prob + hi_cluster_prob) >= 0.44 and min(en_prob, hi_cluster_prob) >= 0.12:
+            if hi_cluster_prob > en_prob and hi_prob >= 0.08:
+                return "hi", hi_prob, True
+            return "en", en_prob, True
         if (
             session_prior_lang in PRIMARY_LANGUAGES
             and norm_top == session_prior_lang
-            and prob >= 0.30
+            and prob >= 0.25
         ):
             return session_prior_lang, prob, False
         return "unknown", prob, False
@@ -164,25 +188,23 @@ def resolve_auto_language(
     ):
         return norm_top, prob, True
 
-    # Spoken Hindi often splits Whisper softmax mass with Urdu ('ur')
-    hi_hint_score = hi_prob + (0.5 * ur_prob if hi_prob >= 0.12 else 0.0)
-    if hi_hint_score > en_prob and hi_prob >= 0.12:
+    if hi_cluster_prob > en_prob and (hi_prob >= 0.08 or ur_prob >= 0.20):
         best_primary = "hi"
-        best_prob = hi_prob
-        comp_score = hi_hint_score
+        best_prob = hi_prob if hi_prob >= 0.08 else hi_cluster_prob
+        comp_score = hi_cluster_prob
     else:
         best_primary = "en"
         best_prob = en_prob
         comp_score = en_prob
 
     if comp_score >= PRIMARY_RECOVER_MIN_CONFIDENCE and (
-        comp_score >= prob * 0.45 or (en_prob + hi_prob) >= 0.35
+        comp_score >= prob * 0.42 or (en_prob + hi_cluster_prob) >= 0.32
     ):
-        return best_primary, best_prob, comp_score >= 0.30
+        return best_primary, best_prob, comp_score >= 0.28
 
     if (
         session_prior_lang in PRIMARY_LANGUAGES
-        and prob_map.get(session_prior_lang, 0.0) >= 0.18
+        and prob_map.get(session_prior_lang, 0.0) >= 0.16
     ):
         return session_prior_lang, prob_map[session_prior_lang], False
 
@@ -321,7 +343,14 @@ class SpeechEngine:
 
         def _run_transcribe(
             use_vad: bool,
-        ) -> tuple[list[tuple[float, float, str]], str, float, float | None, list[tuple[float, float, str]]]:
+        ) -> tuple[
+            list[tuple[float, float, str]],
+            str,
+            float,
+            float | None,
+            list[tuple[float, float, str]],
+            bool,
+        ]:
             decode_lang = lang_arg
             resolved_lang_override: str | None = None
             resolved_prob_override: float | None = None
@@ -337,7 +366,7 @@ class SpeechEngine:
                         "Whisper pass (vad=True): audio_dur=%.2fs duration_after_vad=0.00s segments=0 lang=unknown (0.00)",
                         original_duration,
                     )
-                    return [], "unknown", 0.0, 0.0, []
+                    return [], "unknown", 0.0, 0.0, [], False
                 vad_chunks, _ = collect_chunks(audio_pcm, speech_chunks)
                 vad_audio = (
                     np.concatenate(vad_chunks, axis=0)
@@ -346,8 +375,13 @@ class SpeechEngine:
                 )
                 detect_dur = round(float(vad_audio.size) / float(TARGET_SAMPLE_RATE), 2)
                 if detect_dur <= 0.0:
-                    return [], "unknown", 0.0, 0.0, []
-                detect_target_audio = vad_audio
+                    return [], "unknown", 0.0, 0.0, [], False
+                # Give detect_language unchopped window context when VAD leaves a brief snippet
+                detect_target_audio = (
+                    audio_pcm
+                    if (detect_dur < 1.2 and original_duration >= 1.5)
+                    else vad_audio
+                )
 
             if lang_arg is None and has_native_detect:
                 raw_lang, raw_prob, all_probs = model.detect_language(
@@ -371,64 +405,88 @@ class SpeechEngine:
                     resolved_lang_override = resolved_lang
                     resolved_prob_override = resolved_prob
                 else:
-                    # Wait for more audio on intermediate windows instead of decoding with rejected raw_lang
-                    if not allow_vad_fallback:
-                        logger.info(
-                            "Deferring unresolved auto window (vad_dur=%.2fs raw_lang=%s prob=%.2f).",
-                            detect_dur,
-                            raw_lang,
-                            float(raw_prob or 0.0),
-                        )
-                        return [], "unknown", 0.0, detect_dur, []
-
                     en_prob = prob_map.get("en", 0.0)
                     hi_prob = prob_map.get("hi", 0.0)
                     ur_prob = prob_map.get("ur", 0.0)
-                    hi_score = hi_prob + (0.5 * ur_prob if hi_prob >= 0.10 else 0.0)
+                    mr_prob = prob_map.get("mr", 0.0)
+                    ne_prob = prob_map.get("ne", 0.0)
+                    hi_score = (
+                        hi_prob
+                        + (0.55 * ur_prob if (hi_prob >= 0.08 or ur_prob >= 0.20) else 0.0)
+                        + (0.35 * (mr_prob + ne_prob) if hi_prob >= 0.06 else 0.0)
+                    )
+                    recover_floor = 0.15 if allow_vad_fallback else 0.20
 
-                    # On final inference, recover with a plausible primary candidate or session prior,
-                    # never decoding with a rejected unsupported language like 'hu'/'zh'/'nn'
                     if session_prior_lang in PRIMARY_LANGUAGES:
                         decode_lang = session_prior_lang
-                    elif max(en_prob, hi_score) >= 0.15:
-                        decode_lang = "hi" if (hi_score > en_prob and hi_prob >= 0.10) else "en"
+                    elif max(en_prob, hi_score) >= recover_floor:
+                        decode_lang = (
+                            "hi"
+                            if (hi_score > en_prob and (hi_prob >= 0.08 or ur_prob >= 0.20))
+                            else "en"
+                        )
                     else:
+                        log_prefix = (
+                            "Final auto window indeterminate"
+                            if allow_vad_fallback
+                            else "Deferring unresolved auto window"
+                        )
                         logger.info(
-                            "Final auto window indeterminate (dur=%.2fs raw_lang=%s prob=%.2f); skipping decode.",
+                            "%s (dur=%.2fs raw_lang=%s prob=%.2f).",
+                            log_prefix,
                             detect_dur,
                             raw_lang,
                             float(raw_prob or 0.0),
                         )
-                        return [], "unknown", 0.0, detect_dur, []
+                        return [], "unknown", 0.0, detect_dur, [], True
 
                     is_final_recovery = True
                     resolved_lang_override = "unknown"
                     resolved_prob_override = prob_map.get(decode_lang, float(raw_prob or 0.0))
+
+            effective_prompt = prompt_arg
+            if decode_lang == "hi":
+                if initial_prompt and _DEVANAGARI_RE.search(initial_prompt):
+                    effective_prompt = initial_prompt.strip()[-160:]
+                else:
+                    effective_prompt = _HINDI_SCRIPT_ANCHOR
 
             kwargs = {
                 "task": "transcribe",
                 "language": decode_lang,
                 "beam_size": beam_size,
                 "best_of": 1 if beam_size <= 1 else 2,
-                "temperature": 0.0,
+                "temperature": (0.0, 0.2) if allow_vad_fallback else 0.0,
+                "compression_ratio_threshold": 2.2,
                 "vad_filter": use_vad,
                 "word_timestamps": use_word_timestamps,
-                "condition_on_previous_text": True,
-                "initial_prompt": prompt_arg,
+                "condition_on_previous_text": False,
+                "repetition_penalty": 1.02,
+                "no_repeat_ngram_size": 6,
+                "initial_prompt": effective_prompt,
                 "no_speech_threshold": 0.6,
                 "log_prob_threshold": -1.0,
             }
             if use_vad:
                 kwargs["vad_parameters"] = vad_params
 
-            segments_iter, info = model.transcribe(audio_pcm, **kwargs)
+            transcribe_audio = (
+                np.concatenate(
+                    [audio_pcm, np.zeros(int(0.4 * TARGET_SAMPLE_RATE), dtype=np.float32)]
+                )
+                if allow_vad_fallback
+                else audio_pcm
+            )
+            segments_iter, info = model.transcribe(transcribe_audio, **kwargs)
             collected: list[tuple[float, float, str]] = []
             collected_words: list[tuple[float, float, str]] = []
             for seg in segments_iter:
                 seg_text = (seg.text or "").strip()
                 if not seg_text:
                     continue
-                collected.append((float(seg.start), float(seg.end), seg_text))
+                seg_start = max(0.0, min(original_duration, float(seg.start)))
+                seg_end = max(seg_start, min(original_duration, float(seg.end)))
+                collected.append((seg_start, seg_end, seg_text))
                 if use_word_timestamps:
                     seg_words = getattr(seg, "words", None) or []
                     for w in seg_words:
@@ -494,23 +552,36 @@ class SpeechEngine:
                 lang,
                 prob,
             )
-            return collected, lang, prob, dur_after_vad_val, collected_words
+            return collected, lang, prob, dur_after_vad_val, collected_words, False
 
         with self._infer_lock:
-            segment_tuples, detected_lang, lang_prob, duration_after_vad, final_words = _run_transcribe(True)
+            (
+                segment_tuples,
+                detected_lang,
+                lang_prob,
+                duration_after_vad,
+                final_words,
+                skipped_for_noise,
+            ) = _run_transcribe(True)
 
-            # Retry once without VAD only on final transcription when non-silent audio was stripped
+            # Retry once without VAD on final pass if VAD stripped all or nearly all speech
+            vad_heavily_stripped = (
+                duration_after_vad is None
+                or duration_after_vad <= 0.5
+                or (original_duration >= 2.0 and duration_after_vad < original_duration * 0.6)
+            )
             if (
                 allow_vad_fallback
                 and not segment_tuples
-                and duration_after_vad is not None
-                and duration_after_vad <= 0.0
+                and not skipped_for_noise
+                and vad_heavily_stripped
             ):
                 logger.info(
-                    "VAD removed all non-silent final audio (%.2fs); retrying once without VAD.",
+                    "VAD removed speech on final audio (audio=%.2fs, after_vad=%s); retrying once without VAD.",
                     original_duration,
+                    f"{duration_after_vad:.2f}s" if duration_after_vad is not None else "n/a",
                 )
-                segment_tuples, detected_lang, lang_prob, _, final_words = _run_transcribe(False)
+                segment_tuples, detected_lang, lang_prob, _, final_words, _ = _run_transcribe(False)
 
         if word_timestamps_out is not None and final_words:
             word_timestamps_out.extend(final_words)
@@ -726,12 +797,18 @@ class StreamingTranscriptionSession:
                     return self._finalize_session()
                 return None
 
-            beam_size = 2 if (is_final and self.language_hint != "auto") else 1
+            beam_size = 2 if is_final else 1
             prior_lang: str | None = None
             if self.language_hint == "auto" and self.lang_counts:
-                top_prior = self.lang_counts.most_common(1)[0][0]
-                if top_prior in PRIMARY_LANGUAGES:
-                    prior_lang = top_prior
+                if (
+                    self.prev_hypothesis_lang in PRIMARY_LANGUAGES
+                    and self.lang_counts.get(self.prev_hypothesis_lang, 0) > 0
+                ):
+                    prior_lang = self.prev_hypothesis_lang
+                else:
+                    top_prior = self.lang_counts.most_common(1)[0][0]
+                    if top_prior in PRIMARY_LANGUAGES:
+                        prior_lang = top_prior
 
             transcribe_kwargs: dict = {
                 "audio_pcm": window_pcm,
@@ -806,8 +883,15 @@ class StreamingTranscriptionSession:
                 if p_end <= safe_switch_cutoff:
                     # Preserve if skipped in new pass OR overlaps an early segment that switched script
                     overlaps_later_only = abs_segments[0][0] >= p_end - 0.3
-                    replaced_by_new_lang = len(abs_segments) >= 2 and abs_segments[0][1] <= p_end + 0.5
-                    if overlaps_later_only or replaced_by_new_lang:
+                    replaced_multi = len(abs_segments) >= 2 and abs_segments[0][1] <= p_end + 0.5
+                    replaced_single_span = (
+                        len(abs_segments) == 1
+                        and abs_segments[0][0] < p_end - 0.3
+                        and abs_segments[0][1] > p_end + 0.8
+                        and len(p_text.split()) >= 2
+                        and (p_end - p_start) >= 0.8
+                    )
+                    if overlaps_later_only or replaced_multi or replaced_single_span:
                         preserved.append((p_start, p_end, p_text))
                     else:
                         break
@@ -816,6 +900,9 @@ class StreamingTranscriptionSession:
 
             if preserved:
                 cutoff_end = preserved[-1][1]
+                spanned_single = (
+                    len(abs_segments) == 1 and abs_segments[0][0] < cutoff_end - 0.3
+                )
                 for p_start, p_end, p_text in preserved:
                     self.confirmed_text = _append_text_segment(self.confirmed_text, p_text)
                     self.confirmed_segments.append(
@@ -828,8 +915,45 @@ class StreamingTranscriptionSession:
                     )
                 self.window_start_sec = max(self.window_start_sec, cutoff_end)
                 self._overlap_retained = False
-                abs_segments = [s for s in abs_segments if s[1] > cutoff_end + 0.25]
                 self.prev_hypothesis_segments = []
+
+                if spanned_single:
+                    if is_final and (total_sec - self.window_start_sec) >= 0.4:
+                        with self._data_lock:
+                            tail_idx = max(
+                                0, int(round(self.window_start_sec * TARGET_SAMPLE_RATE))
+                            )
+                            tail_pcm = self._pcm[tail_idx:].copy()
+                        tail_kwargs: dict = {
+                            "audio_pcm": tail_pcm,
+                            "language_hint": (
+                                detected_lang
+                                if detected_lang in PRIMARY_LANGUAGES
+                                else self.language_hint
+                            ),
+                            "initial_prompt": None,
+                            "beam_size": beam_size,
+                            "allow_vad_fallback": True,
+                        }
+                        if self._supports_prior_lang_kw and detected_lang in PRIMARY_LANGUAGES:
+                            tail_kwargs["session_prior_lang"] = detected_lang
+                        tail_segs, tail_lang, tail_prob = self.engine.transcribe_window(
+                            **tail_kwargs
+                        )
+                        if tail_lang and tail_lang not in ("unknown", "auto"):
+                            detected_lang = tail_lang
+                            lang_prob = tail_prob
+                            self.lang_counts[detected_lang] += 1
+                            self.last_language = detected_lang
+                            self.last_language_probability = round(lang_prob, 3)
+                        abs_segments = [
+                            (self.window_start_sec + s, self.window_start_sec + e, text)
+                            for s, e, text in tail_segs
+                        ]
+                    else:
+                        abs_segments = []
+                else:
+                    abs_segments = [s for s in abs_segments if s[1] > cutoff_end + 0.25]
 
         if is_final:
             for abs_start, abs_end, seg_text in abs_segments:
@@ -905,11 +1029,22 @@ class StreamingTranscriptionSession:
                             language=detected_lang,
                         )
                     )
-            self.window_start_sec = max(self.window_start_sec, committed_slice[-1][1])
+            backed_off = False
+            next_start = committed_slice[-1][1]
+            if commit_count < len(abs_segments):
+                next_seg_start = abs_segments[commit_count][0]
+                if next_start > next_seg_start - 0.12:
+                    adjusted = max(committed_slice[-1][0] + 0.05, next_seg_start - 0.12)
+                    backed_off = adjusted < committed_slice[-1][1]
+                    next_start = adjusted
+            self.window_start_sec = max(self.window_start_sec, next_start)
             self._window_anchors = [
                 (t, w) for t, w in self._window_anchors if t > self.window_start_sec + 4.0
             ]
-            self._overlap_retained = False
+            self._overlap_retained = backed_off or (
+                commit_count < len(abs_segments)
+                and (abs_segments[commit_count][0] - committed_slice[-1][1]) < 0.25
+            )
             remaining_segments = abs_segments[commit_count:]
         elif window_dur > 22.0 and len(abs_segments) == 1:
             seg_start, seg_end, seg_text = abs_segments[0]
