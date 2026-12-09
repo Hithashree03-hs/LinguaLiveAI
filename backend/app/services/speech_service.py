@@ -162,12 +162,14 @@ class SpeechEngine:
         language_hint: str | None = None,
         initial_prompt: str | None = None,
         beam_size: int = 1,
+        allow_vad_fallback: bool = False,
     ) -> tuple[list[tuple[float, float, str]], str, float]:
         """
         Execute Faster-Whisper transcription on a 16kHz float32 PCM window.
-        Strictly uses task='transcribe' (never translates) and vad_filter=True.
+        Strictly uses task='transcribe' (never translates) and vad_filter=True,
+        retrying without VAD only when allow_vad_fallback is True (final pass).
         Uses fast greedy decoding (beam_size=1) during live updates and
-        higher-precision beam search on finalization.
+        higher-precision beam search on finalization with temperature=0.0.
         """
         if audio_pcm.size == 0 or is_audio_effectively_silent(audio_pcm):
             return [], "unknown", 0.0
@@ -195,6 +197,7 @@ class SpeechEngine:
                 "language": lang_arg,
                 "beam_size": beam_size,
                 "best_of": 1 if beam_size <= 1 else 2,
+                "temperature": 0.0,
                 "vad_filter": use_vad,
                 "word_timestamps": False,
                 "condition_on_previous_text": True,
@@ -231,14 +234,15 @@ class SpeechEngine:
         with self._infer_lock:
             segment_tuples, detected_lang, lang_prob, duration_after_vad = _run_transcribe(True)
 
-            # If non-silent audio was completely stripped by VAD, retry once without VAD
+            # Retry once without VAD only on final transcription when non-silent audio was stripped
             if (
-                not segment_tuples
+                allow_vad_fallback
+                and not segment_tuples
                 and duration_after_vad is not None
                 and duration_after_vad <= 0.0
             ):
                 logger.info(
-                    "VAD removed all non-silent audio (%.2fs); retrying once without VAD.",
+                    "VAD removed all non-silent final audio (%.2fs); retrying once without VAD.",
                     original_duration,
                 )
                 segment_tuples, detected_lang, lang_prob, _ = _run_transcribe(False)
@@ -379,6 +383,7 @@ class StreamingTranscriptionSession:
             language_hint=self.language_hint,
             initial_prompt=self.confirmed_text or None,
             beam_size=beam_size,
+            allow_vad_fallback=is_final,
         )
 
         self.last_transcribed_audio_sec = total_sec

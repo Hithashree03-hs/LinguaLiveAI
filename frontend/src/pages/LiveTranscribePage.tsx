@@ -244,18 +244,45 @@ export function LiveTranscribePage() {
     setElapsedSeconds(accumulatedMsRef.current / 1000)
   }, [])
 
-  const flushPendingChunks = useCallback(async () => {
+  const sendBlobOverWs = useCallback(async (blob: Blob, targetWs: WebSocket): Promise<boolean> => {
+    try {
+      const buf = await blob.arrayBuffer()
+      if (
+        wsRef.current === targetWs &&
+        targetWs.readyState === WebSocket.OPEN &&
+        wsReadyRef.current
+      ) {
+        targetWs.send(buf)
+        return true
+      }
+      return false
+    } catch {
+      return false
+    }
+  }, [])
+
+  const drainPendingQueue = useCallback(async () => {
     const ws = wsRef.current
     if (!ws || ws.readyState !== WebSocket.OPEN || !wsReadyRef.current) return
     while (pendingChunksRef.current.length > 0) {
-      const nextBlob = pendingChunksRef.current.shift()
-      if (!nextBlob || nextBlob.size === 0) continue
-      const buf = await nextBlob.arrayBuffer()
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(buf)
+      const nextBlob = pendingChunksRef.current[0]
+      if (!nextBlob || nextBlob.size === 0) {
+        pendingChunksRef.current.shift()
+        continue
       }
+      const sent = await sendBlobOverWs(nextBlob, ws)
+      if (!sent) break
+      pendingChunksRef.current.shift()
     }
-  }, [])
+  }, [sendBlobOverWs])
+
+  const flushPendingChunks = useCallback(() => {
+    chunkSendChainRef.current = chunkSendChainRef.current.then(
+      drainPendingQueue,
+      drainPendingQueue
+    )
+    return chunkSendChainRef.current
+  }, [drainPendingQueue])
 
   const createMediaRecorderForStream = useCallback(
     (stream: MediaStream) => {
@@ -268,16 +295,16 @@ export function LiveTranscribePage() {
         if (!event.data || event.data.size === 0) return
         const chunkBlob = event.data
         chunkSendChainRef.current = chunkSendChainRef.current.then(async () => {
+          await drainPendingQueue()
           const ws = wsRef.current
-          if (ws && ws.readyState === WebSocket.OPEN && wsReadyRef.current) {
-            try {
-              const buffer = await chunkBlob.arrayBuffer()
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(buffer)
-              } else {
-                pendingChunksRef.current.push(chunkBlob)
-              }
-            } catch {
+          if (
+            pendingChunksRef.current.length === 0 &&
+            ws &&
+            ws.readyState === WebSocket.OPEN &&
+            wsReadyRef.current
+          ) {
+            const sent = await sendBlobOverWs(chunkBlob, ws)
+            if (!sent) {
               pendingChunksRef.current.push(chunkBlob)
             }
           } else {
@@ -294,7 +321,7 @@ export function LiveTranscribePage() {
       recorder.start(1000)
       return recorder
     },
-    []
+    [drainPendingQueue, sendBlobOverWs]
   )
 
   const openWebSocketConnection = useCallback(
@@ -335,7 +362,6 @@ export function LiveTranscribePage() {
         }
 
         if (msg.type === 'ready') {
-          wsReadyRef.current = true
           setSocketStatus('connected')
           setErrorMessage(null)
 
@@ -359,6 +385,7 @@ export function LiveTranscribePage() {
                   // ignore
                 }
               }
+              await chunkSendChainRef.current
               pendingChunksRef.current = []
               const restarted = createMediaRecorderForStream(mediaStreamRef.current)
               if (isCurrentlyPaused && restarted.state === 'recording') {
@@ -375,7 +402,10 @@ export function LiveTranscribePage() {
             setStatus((curr) => (curr === 'connecting' ? 'recording' : curr))
           }
 
-          await flushPendingChunks()
+          if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+            wsReadyRef.current = true
+            await flushPendingChunks()
+          }
         } else if (msg.type === 'status') {
           setServerProcessing(msg.status === 'processing' || msg.status === 'finalizing')
         } else if (msg.type === 'transcript_update') {

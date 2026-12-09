@@ -80,8 +80,19 @@ def test_sliding_window_confirmation_avoids_duplication() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        def transcribe_window(self, audio_pcm, language_hint=None, initial_prompt=None, beam_size=1):
+        def transcribe_window(
+            self,
+            audio_pcm,
+            language_hint=None,
+            initial_prompt=None,
+            beam_size=1,
+            allow_vad_fallback: bool = False,
+        ):
             self.calls += 1
+            if self.calls <= 2:
+                assert allow_vad_fallback is False
+            else:
+                assert allow_vad_fallback is True
             if self.calls == 1:
                 return (
                     [
@@ -140,10 +151,19 @@ def test_cross_language_switch_preserves_prior_script_segment() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        def transcribe_window(self, audio_pcm, language_hint=None, initial_prompt=None, beam_size=1):
+        def transcribe_window(
+            self,
+            audio_pcm,
+            language_hint=None,
+            initial_prompt=None,
+            beam_size=1,
+            allow_vad_fallback: bool = False,
+        ):
             self.calls += 1
             if self.calls == 1:
+                assert allow_vad_fallback is False
                 return [(0.0, 2.0, "Welcome everyone.")], "en", 0.72
+            assert allow_vad_fallback is True
             return [
                 (0.0, 2.0, "वल्क्म यवरीवान"),
                 (2.5, 6.0, "आज हम टेस्ट कर रहे हैं"),
@@ -214,7 +234,13 @@ def test_websocket_streaming_lifecycle_and_error_handling(
     token = token_data["access_token"]
 
     # Deterministic stub for CI-fast WebSocket protocol verification
-    def fake_transcribe_window(audio_pcm, language_hint=None, initial_prompt=None, beam_size=1):
+    def fake_transcribe_window(
+        audio_pcm,
+        language_hint=None,
+        initial_prompt=None,
+        beam_size=1,
+        allow_vad_fallback: bool = False,
+    ):
         dur = len(audio_pcm) / 16000.0
         if dur < 0.2:
             return [], "unknown", 0.0
@@ -371,9 +397,11 @@ def test_websocket_disconnect_during_finalization_does_not_crash(
 def test_transcribe_window_vad_threshold_and_fallback_retry() -> None:
     """
     Verify:
-    1) Non-silent audio stripped completely by VAD (duration_after_vad == 0.0) retries once without VAD.
-    2) Genuinely silent audio returns early without invoking Whisper or retrying.
-    3) Normal VAD pass uses threshold=0.3 and does not run a second pass when audio survives VAD.
+    1) Genuinely silent audio returns early without invoking Whisper or retrying.
+    2) Intermediate windows (allow_vad_fallback=False) do NOT retry without VAD when stripped.
+    3) Final windows (allow_vad_fallback=True) retry once without VAD when non-silent audio is stripped.
+    4) Normal VAD pass uses threshold=0.3 and temperature=0.0 without running a second pass.
+    5) StreamingTranscriptionSession passes allow_vad_fallback=is_final to transcribe_window.
     """
     from types import SimpleNamespace
     from app.services.speech_service import SpeechEngine
@@ -394,36 +422,133 @@ def test_transcribe_window_vad_threshold_and_fallback_retry() -> None:
     silent_engine = SpeechEngine()
     silent_model = RecordingFakeModel(strip_vad=True)
     silent_engine._model = silent_model  # type: ignore[assignment]
-    segs, lang, prob = silent_engine.transcribe_window(np.zeros(16000, dtype=np.float32))
+    segs, lang, prob = silent_engine.transcribe_window(
+        np.zeros(16000, dtype=np.float32),
+        allow_vad_fallback=True,
+    )
     assert segs == []
     assert lang == "unknown"
     assert prob == 0.0
     assert len(silent_model.calls) == 0
 
-    # 2. Non-silent audio completely removed by VAD retries once with vad_filter=False
+    audible_pcm = (0.05 * np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 1.5, 24000))).astype(np.float32)
+
+    # 2. Intermediate window (allow_vad_fallback=False) must NOT retry without VAD
+    interim_engine = SpeechEngine()
+    interim_model = RecordingFakeModel(strip_vad=True)
+    interim_engine._model = interim_model  # type: ignore[assignment]
+    segs, lang, prob = interim_engine.transcribe_window(audible_pcm, allow_vad_fallback=False)
+    assert len(interim_model.calls) == 1
+    assert interim_model.calls[0]["vad_filter"] is True
+    assert interim_model.calls[0]["temperature"] == 0.0
+    assert segs == []
+
+    # 3. Final window (allow_vad_fallback=True) retries once with vad_filter=False
     fallback_engine = SpeechEngine()
     fallback_model = RecordingFakeModel(strip_vad=True)
     fallback_engine._model = fallback_model  # type: ignore[assignment]
-    audible_pcm = (0.05 * np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 1.5, 24000))).astype(np.float32)
-    segs, lang, prob = fallback_engine.transcribe_window(audible_pcm)
+    segs, lang, prob = fallback_engine.transcribe_window(audible_pcm, allow_vad_fallback=True)
     assert len(fallback_model.calls) == 2
     assert fallback_model.calls[0]["vad_filter"] is True
+    assert fallback_model.calls[0]["temperature"] == 0.0
     assert fallback_model.calls[0]["vad_parameters"] == {
         "threshold": 0.3,
         "min_silence_duration_ms": 400,
         "speech_pad_ms": 300,
     }
     assert fallback_model.calls[1]["vad_filter"] is False
+    assert fallback_model.calls[1]["temperature"] == 0.0
     assert segs == [(0.0, 1.2, "Hello Render test")]
     assert lang == "en"
 
-    # 3. Normal non-silent audio with surviving VAD does NOT retry
+    # 4. Normal non-silent audio with surviving VAD does NOT retry even on final
     normal_engine = SpeechEngine()
     normal_model = RecordingFakeModel(strip_vad=False)
     normal_engine._model = normal_model  # type: ignore[assignment]
-    segs, lang, prob = normal_engine.transcribe_window(audible_pcm)
+    segs, lang, prob = normal_engine.transcribe_window(audible_pcm, allow_vad_fallback=True)
     assert len(normal_model.calls) == 1
     assert normal_model.calls[0]["vad_filter"] is True
+    assert normal_model.calls[0]["temperature"] == 0.0
     assert segs == [(0.0, 1.2, "Hello Render test")]
+
+    # 5. Session caller enables fallback ONLY on final pass
+    session_engine = SpeechEngine()
+    session_model = RecordingFakeModel(strip_vad=True)
+    session_engine._model = session_model  # type: ignore[assignment]
+    session = StreamingTranscriptionSession(engine=session_engine)
+    session._pcm = audible_pcm.copy()
+
+    interim_state = session.process_window(force=True, is_final=False)
+    assert interim_state is not None
+    assert interim_state.has_speech is False
+    assert len(session_model.calls) == 1
+
+    final_state = session.process_window(force=True, is_final=True)
+    assert final_state is not None
+    assert final_state.is_final is True
+    assert final_state.full_text == "Hello Render test"
+    assert len(session_model.calls) == 3  # 1 from interim + 2 (vad=True, vad=False) from final
+
+
+def test_websocket_ping_pong_during_finalization_and_clean_close(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ping/pong works while final inference runs and final message precedes WS close."""
+    import threading
+    from app.api.routes import ws as ws_module
+
+    _, token_data = register_and_get_headers(client, email="wspingfinal@example.com")
+    token = token_data["access_token"]
+
+    final_started = threading.Event()
+    allow_final_finish = threading.Event()
+
+    def controlled_transcribe(
+        audio_pcm,
+        language_hint=None,
+        initial_prompt=None,
+        beam_size=1,
+        allow_vad_fallback: bool = False,
+    ):
+        if allow_vad_fallback:
+            final_started.set()
+            assert allow_final_finish.wait(timeout=5.0)
+            return [(0.0, 1.0, "Finalized after ping")], "en", 0.95
+        return [], "unknown", 0.0
+
+    monkeypatch.setattr(ws_module.speech_engine, "transcribe_window", controlled_transcribe)
+    webm_bytes = _build_webm_opus_bytes(duration_sec=1.2, silent=False)
+
+    with client.websocket_connect("/api/ws/transcribe") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        assert ws.receive_json()["type"] == "ready"
+
+        ws.send_bytes(webm_bytes)
+        ws.send_json({"type": "stop"})
+
+        seen_finalizing = False
+        for _ in range(4):
+            msg = ws.receive_json()
+            if msg.get("type") == "status" and msg.get("status") == "finalizing":
+                seen_finalizing = True
+                break
+        assert seen_finalizing
+        assert final_started.wait(timeout=2.0)
+
+        # Heartbeat ping must receive pong even while final inference is still executing
+        ws.send_json({"type": "ping"})
+        pong = ws.receive_json()
+        assert pong == {"type": "pong"}
+
+        # Let final inference complete and confirm final transcript arrives before clean close
+        allow_final_finish.set()
+        final_msg = ws.receive_json()
+        assert final_msg["type"] == "final"
+        assert final_msg["is_final"] is True
+        assert "Finalized after ping" in final_msg["transcript"]
+
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
 
 

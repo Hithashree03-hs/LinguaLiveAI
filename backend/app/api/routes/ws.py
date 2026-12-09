@@ -366,7 +366,37 @@ async def websocket_transcribe(
 
     try:
         while not disconnect_event.is_set():
-            message = await websocket.receive()
+            if stop_event.is_set():
+                if worker_task.done():
+                    await worker_task
+                    break
+                receive_task = asyncio.create_task(websocket.receive())
+                try:
+                    done, _ = await asyncio.wait(
+                        {receive_task, worker_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if receive_task in done:
+                        message = receive_task.result()
+                    else:
+                        receive_task.cancel()
+                        try:
+                            await receive_task
+                        except (asyncio.CancelledError, *_DISCONNECT_EXCEPTIONS):
+                            pass
+                        await worker_task
+                        break
+                except BaseException:
+                    if not receive_task.done():
+                        receive_task.cancel()
+                        try:
+                            await receive_task
+                        except (asyncio.CancelledError, *_DISCONNECT_EXCEPTIONS):
+                            pass
+                    raise
+            else:
+                message = await websocket.receive()
+
             msg_type = message.get("type")
 
             if msg_type == "websocket.disconnect":
@@ -377,7 +407,7 @@ async def websocket_transcribe(
             text_payload = message.get("text")
 
             if binary_chunk is not None:
-                if session.is_paused or session.finalized:
+                if stop_event.is_set() or session.is_paused or session.finalized:
                     continue
 
                 try:
@@ -431,6 +461,9 @@ async def websocket_transcribe(
                 if action == "ping":
                     await safe_send({"type": "pong"})
 
+                elif stop_event.is_set():
+                    continue
+
                 elif action == "config":
                     hint = str(data.get("language_hint", "auto")).lower().strip()
                     session.language_hint = hint if hint in {"auto", "hi", "en"} else "auto"
@@ -466,8 +499,6 @@ async def websocket_transcribe(
                     session.is_paused = False
                     stop_event.set()
                     infer_event.set()
-                    await worker_task
-                    break
 
                 else:
                     await safe_send(
@@ -477,6 +508,12 @@ async def websocket_transcribe(
                             "message": f"Unsupported action '{action}'.",
                         }
                     )
+
+        if not disconnect_event.is_set():
+            try:
+                await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
+            except _DISCONNECT_EXCEPTIONS:
+                pass
 
     except _DISCONNECT_EXCEPTIONS:
         disconnect_event.set()
