@@ -29,6 +29,10 @@ _EDGE_PUNCT_RE = re.compile(
 PRIMARY_LANGUAGES = frozenset({"hi", "en"})
 PRIMARY_MIN_CONFIDENCE = 0.36
 PRIMARY_RECOVER_MIN_CONFIDENCE = 0.20
+HINDI_ANCHOR_MIN_CONFIDENCE = 0.65
+SESSION_PRIOR_MIN_CONFIDENCE = 0.50
+AUTO_FIRST_WINDOW_MIN_AUDIO_SEC = 3.0
+AUTO_MIN_DETECT_SPEECH_SEC = 2.0
 OTHER_LANG_MIN_CONFIDENCE = 0.72
 OTHER_LANG_MIN_DURATION_SEC = 2.5
 _HINDI_SCRIPT_ANCHOR = "नमस्ते, हिंदी और English।"
@@ -113,6 +117,109 @@ def _append_text_segment(base: str, addition: str) -> str:
     return f"{base_clean} {add_clean}"
 
 
+def _hindi_probability_cluster(
+    top_lang: str,
+    probabilities: dict[str, float],
+) -> float:
+    """Combine related Hindi/Hindustani probabilities without treating English as Hindi."""
+    hi_prob = probabilities.get("hi", 0.0)
+    ur_prob = probabilities.get("ur", 0.0)
+    mr_prob = probabilities.get("mr", 0.0)
+    ne_prob = probabilities.get("ne", 0.0)
+    allow_hi_cluster = top_lang in {"hi", "ur", "mr", "ne"} or hi_prob >= 0.25
+    return (
+        hi_prob
+        + (0.55 * ur_prob if (allow_hi_cluster and (hi_prob >= 0.08 or ur_prob >= 0.20)) else 0.0)
+        + (
+            0.35 * (mr_prob + ne_prob)
+            if (allow_hi_cluster and (hi_prob >= 0.06 or (mr_prob + ne_prob) >= 0.25))
+            else 0.0
+        )
+    )
+
+
+def _has_hindi_english_probability_support(en_prob: float, hi_cluster_prob: float) -> bool:
+    """Identify a mixed candidate without turning either language into a hard decoder choice."""
+    return en_prob >= 0.12 and hi_cluster_prob >= 0.12 and en_prob + hi_cluster_prob >= 0.44
+
+
+def _has_mixed_script(text: str) -> bool:
+    return bool(_DEVANAGARI_RE.search(text) and _LATIN_RE.search(text))
+
+
+def _merge_mixed_hypothesis_words(
+    primary_words: list[tuple[float, float, str, float | None]],
+    hindi_words: list[tuple[float, float, str, float | None]],
+) -> tuple[list[tuple[float, float, str, float | None]], bool]:
+    """Keep English-decoded words, replacing aligned Latin transliterations only
+    when the Hindi-constrained hypothesis supplies a Devanagari word with at
+    least as high a reported word probability.
+
+    The language-constrained pass is a candidate, never a whole-window result:
+    only timestamp-aligned Devanagari words can replace primary output. This
+    preserves English technical terms and avoids adding unsupported Hindi text.
+    """
+    if not primary_words or not hindi_words:
+        return primary_words, False
+
+    removed_primary: set[int] = set()
+    replacements: list[tuple[float, float, str, float | None]] = []
+    for hindi_word in hindi_words:
+        start, end, text, hindi_probability = hindi_word
+        if not _DEVANAGARI_RE.search(text) or hindi_probability is None:
+            continue
+
+        overlaps = [
+            idx
+            for idx, (primary_start, primary_end, _, _) in enumerate(primary_words)
+            if min(end, primary_end) > max(start, primary_start)
+        ]
+        if not overlaps:
+            continue
+        primary_probabilities = [primary_words[idx][3] for idx in overlaps]
+        if any(probability is None for probability in primary_probabilities):
+            continue
+        primary_probability = sum(
+            float(probability) for probability in primary_probabilities if probability is not None
+        ) / len(primary_probabilities)
+        if hindi_probability >= primary_probability:
+            removed_primary.update(overlaps)
+            replacements.append(hindi_word)
+
+    if not replacements:
+        return primary_words, False
+    merged = [word for idx, word in enumerate(primary_words) if idx not in removed_primary]
+    merged.extend(replacements)
+    merged.sort(key=lambda word: (word[0], word[1]))
+    return merged, True
+
+
+def _segments_from_timed_words(
+    words: list[tuple[float, float, str, float | None]],
+) -> list[tuple[float, float, str]]:
+    """Group selected words into timestamped phrases without flattening scripts."""
+    if not words:
+        return []
+    segments: list[tuple[float, float, str]] = []
+    start, end, first_text, _ = words[0]
+    phrase_text = first_text.strip()
+    previous_text = first_text.strip()
+    for word_start, word_end, word_text, _ in words[1:]:
+        clean_text = word_text.strip()
+        sentence_ended = previous_text.endswith((".", "!", "?", "\u0964", "\u0965"))
+        if word_start - end > 0.65 or sentence_ended:
+            if phrase_text:
+                segments.append((start, end, phrase_text))
+            start, phrase_text = word_start, clean_text
+        else:
+            phrase_text = _append_text_segment(phrase_text, clean_text)
+        end = max(end, word_end)
+        previous_text = clean_text
+    if phrase_text:
+        segments.append((start, end, phrase_text))
+    return segments
+
+
 def resolve_auto_language(
     top_lang: str,
     top_prob: float,
@@ -146,24 +253,24 @@ def resolve_auto_language(
 
     en_prob = prob_map.get("en", 0.0)
     hi_prob = prob_map.get("hi", 0.0)
-    ur_prob = prob_map.get("ur", 0.0)
-    mr_prob = prob_map.get("mr", 0.0)
-    ne_prob = prob_map.get("ne", 0.0)
-    # Spoken Hindi/Hindustani often splits softmax mass across ur/mr/ne in tiny/base models
-    hi_cluster_prob = (
-        hi_prob
-        + (0.55 * ur_prob if (hi_prob >= 0.08 or ur_prob >= 0.20) else 0.0)
-        + (0.35 * (mr_prob + ne_prob) if (hi_prob >= 0.06 or (mr_prob + ne_prob) >= 0.25) else 0.0)
-    )
+    hi_cluster_prob = _hindi_probability_cluster(norm_top, prob_map)
 
     if norm_top in PRIMARY_LANGUAGES:
-        # Preserve Hindi session continuity when English loanwords appear in Hinglish:
-        # only switch an established Hindi session to English on strong English evidence.
+        # Preserve Hindi session continuity when English loanwords appear in Hinglish,
+        # without allowing a weak prior to suppress a clear English detection.
         if (
             session_prior_lang == "hi"
             and norm_top == "en"
-            and not (en_prob >= 0.80 and hi_cluster_prob < 0.15)
-            and en_prob < 0.88
+            and en_prob >= 0.65
+            and en_prob >= hi_cluster_prob + 0.15
+        ):
+            return "en", en_prob, True
+        if (
+            session_prior_lang == "hi"
+            and norm_top == "en"
+            and en_prob < 0.70
+            and hi_cluster_prob >= 0.18
+            and not (en_prob >= 0.60 and hi_cluster_prob < 0.22)
         ):
             hi_keep_prob = hi_prob if hi_prob >= 0.08 else max(hi_cluster_prob, 0.25)
             return "hi", hi_keep_prob, False
@@ -171,9 +278,10 @@ def resolve_auto_language(
             return norm_top, prob, True
         # Code-switched Hinglish splits Whisper mass across hi & en
         if (en_prob + hi_cluster_prob) >= 0.44 and min(en_prob, hi_cluster_prob) >= 0.12:
-            if hi_cluster_prob > en_prob and hi_prob >= 0.08:
+            if hi_cluster_prob > en_prob and hi_prob >= PRIMARY_MIN_CONFIDENCE:
                 return "hi", hi_prob, True
-            return "en", en_prob, True
+            if en_prob >= 0.28 and en_prob >= hi_cluster_prob:
+                return "en", en_prob, True
         if (
             session_prior_lang in PRIMARY_LANGUAGES
             and norm_top == session_prior_lang
@@ -188,7 +296,14 @@ def resolve_auto_language(
     ):
         return norm_top, prob, True
 
-    if hi_cluster_prob > en_prob and (hi_prob >= 0.08 or ur_prob >= 0.20):
+    # Clustered South Asian probabilities can recover Hindi when they clearly
+    # outrank English; a close 0.28 Hindi candidate remains ambiguous.
+    can_recover_hi = hi_prob >= PRIMARY_MIN_CONFIDENCE or (
+        norm_top in {"ur", "mr", "ne"}
+        and hi_cluster_prob >= 0.40
+        and hi_cluster_prob >= en_prob + 0.35
+    )
+    if hi_cluster_prob > en_prob and can_recover_hi:
         best_primary = "hi"
         best_prob = hi_prob if hi_prob >= 0.08 else hi_cluster_prob
         comp_score = hi_cluster_prob
@@ -215,12 +330,13 @@ def classify_mixed_language(
     text: str,
     lang_counts: Counter[str],
     fallback_lang: str,
+    allow_script_inference: bool = True,
 ) -> tuple[str, list[str]]:
     """
     Detect whether the session is English, Hindi, mixed Hindi-English (hi-en),
     or another Whisper-detected language while preserving actual spoken script.
     """
-    has_devanagari = bool(_DEVANAGARI_RE.search(text))
+    has_devanagari = allow_script_inference and bool(_DEVANAGARI_RE.search(text))
     has_latin = bool(_LATIN_RE.search(text))
 
     detected: list[str] = [
@@ -354,6 +470,8 @@ class SpeechEngine:
             decode_lang = lang_arg
             resolved_lang_override: str | None = None
             resolved_prob_override: float | None = None
+            resolved_confident_override = False
+            is_mixed_window = False
             prob_map: dict[str, float] = {}
             detect_dur = original_duration
             detect_target_audio = audio_pcm
@@ -376,10 +494,23 @@ class SpeechEngine:
                 detect_dur = round(float(vad_audio.size) / float(TARGET_SAMPLE_RATE), 2)
                 if detect_dur <= 0.0:
                     return [], "unknown", 0.0, 0.0, [], False
+                if (
+                    lang_arg is None
+                    and not allow_vad_fallback
+                    and session_prior_lang is None
+                    and detect_dur < AUTO_MIN_DETECT_SPEECH_SEC
+                ):
+                    logger.info(
+                        "Deferring auto detection until %.2fs speech arrives (audio_dur=%.2fs speech_dur=%.2fs).",
+                        AUTO_MIN_DETECT_SPEECH_SEC,
+                        original_duration,
+                        detect_dur,
+                    )
+                    return [], "unknown", 0.0, detect_dur, [], True
                 # Give detect_language unchopped window context when VAD leaves a brief snippet
                 detect_target_audio = (
                     audio_pcm
-                    if (detect_dur < 1.2 and original_duration >= 1.5)
+                    if (detect_dur < 1.6 and original_duration >= 2.0)
                     else vad_audio
                 )
 
@@ -393,59 +524,85 @@ class SpeechEngine:
                         norm_code = (code or "").strip().lower()
                         if norm_code:
                             prob_map[norm_code] = float(p or 0.0)
-                resolved_lang, resolved_prob, _ = resolve_auto_language(
+                en_prob = prob_map.get("en", 0.0)
+                hi_prob = prob_map.get("hi", 0.0)
+                hi_cluster_prob = _hindi_probability_cluster(
+                    (raw_lang or "").strip().lower(),
+                    prob_map,
+                )
+                is_mixed_window = (
+                    (raw_lang or "").strip().lower() in PRIMARY_LANGUAGES
+                    and _has_hindi_english_probability_support(en_prob, hi_cluster_prob)
+                )
+                resolved_lang, resolved_prob, resolved_confident = resolve_auto_language(
                     top_lang=raw_lang,
                     top_prob=raw_prob,
                     all_language_probs=all_probs,
                     audio_duration_sec=detect_dur,
-                    session_prior_lang=session_prior_lang,
+                    session_prior_lang=None if is_mixed_window else session_prior_lang,
                 )
+                if (
+                    resolved_lang == "hi"
+                    and not resolved_confident
+                    and session_prior_lang != "hi"
+                    and prob_map.get("hi", 0.0) < PRIMARY_MIN_CONFIDENCE
+                ):
+                    resolved_lang = "unknown"
+                if (
+                    resolved_lang in PRIMARY_LANGUAGES
+                    and not resolved_confident
+                    and session_prior_lang != resolved_lang
+                    and prob_map.get(resolved_lang, resolved_prob) < PRIMARY_MIN_CONFIDENCE
+                ):
+                    resolved_lang = "unknown"
                 if resolved_lang != "unknown":
                     decode_lang = resolved_lang
                     resolved_lang_override = resolved_lang
                     resolved_prob_override = resolved_prob
+                    resolved_confident_override = resolved_confident
+                    if is_mixed_window:
+                        # Use a deterministic English candidate below; a Hindi
+                        # candidate is decoded separately and script-fused by
+                        # word timestamps. language=None would simply rerun
+                        # whole-window language detection and often pick English.
+                        decode_lang = "en"
                 else:
-                    en_prob = prob_map.get("en", 0.0)
-                    hi_prob = prob_map.get("hi", 0.0)
-                    ur_prob = prob_map.get("ur", 0.0)
-                    mr_prob = prob_map.get("mr", 0.0)
-                    ne_prob = prob_map.get("ne", 0.0)
-                    hi_score = (
-                        hi_prob
-                        + (0.55 * ur_prob if (hi_prob >= 0.08 or ur_prob >= 0.20) else 0.0)
-                        + (0.35 * (mr_prob + ne_prob) if hi_prob >= 0.06 else 0.0)
-                    )
-                    recover_floor = 0.15 if allow_vad_fallback else 0.20
-
-                    if session_prior_lang in PRIMARY_LANGUAGES:
-                        decode_lang = session_prior_lang
-                    elif max(en_prob, hi_score) >= recover_floor:
-                        decode_lang = (
-                            "hi"
-                            if (hi_score > en_prob and (hi_prob >= 0.08 or ur_prob >= 0.20))
-                            else "en"
-                        )
-                    else:
-                        log_prefix = (
-                            "Final auto window indeterminate"
-                            if allow_vad_fallback
-                            else "Deferring unresolved auto window"
-                        )
+                    if not allow_vad_fallback and not is_mixed_window:
                         logger.info(
-                            "%s (dur=%.2fs raw_lang=%s prob=%.2f).",
-                            log_prefix,
+                            "Deferring unresolved auto window (dur=%.2fs raw_lang=%s prob=%.2f).",
                             detect_dur,
                             raw_lang,
                             float(raw_prob or 0.0),
                         )
                         return [], "unknown", 0.0, detect_dur, [], True
-
-                    is_final_recovery = True
+                    decode_lang = "en" if is_mixed_window else None
                     resolved_lang_override = "unknown"
-                    resolved_prob_override = prob_map.get(decode_lang, float(raw_prob or 0.0))
+                    resolved_prob_override = 0.0
+                    if not is_mixed_window:
+                        logger.info(
+                            "Final auto window indeterminate; retrying without a language constraint "
+                            "(dur=%.2fs raw_lang=%s prob=%.2f).",
+                            detect_dur,
+                            raw_lang,
+                            float(raw_prob or 0.0),
+                        )
+                        is_final_recovery = True
 
             effective_prompt = prompt_arg
-            if decode_lang == "hi":
+            use_hindi_prompt = decode_lang == "hi" and (
+                lang_arg == "hi"
+                or (
+                    not is_final_recovery
+                    and resolved_confident_override
+                    and float(resolved_prob_override or 0.0) >= HINDI_ANCHOR_MIN_CONFIDENCE
+                )
+            )
+            if is_mixed_window:
+                # Keep the English candidate free of a Hindi prompt.
+                # A separate Hindi-constrained hypothesis below receives the
+                # bilingual script cue and can only replace aligned words.
+                effective_prompt = None
+            elif use_hindi_prompt:
                 if initial_prompt and _DEVANAGARI_RE.search(initial_prompt):
                     effective_prompt = initial_prompt.strip()[-160:]
                 else:
@@ -459,7 +616,7 @@ class SpeechEngine:
                 "temperature": (0.0, 0.2) if allow_vad_fallback else 0.0,
                 "compression_ratio_threshold": 2.2,
                 "vad_filter": use_vad,
-                "word_timestamps": use_word_timestamps,
+                "word_timestamps": use_word_timestamps or is_mixed_window,
                 "condition_on_previous_text": False,
                 "repetition_penalty": 1.02,
                 "no_repeat_ngram_size": 6,
@@ -477,22 +634,62 @@ class SpeechEngine:
                 if allow_vad_fallback
                 else audio_pcm
             )
+
+            def _collect_hypothesis(segments_iter):
+                hypothesis_segments: list[tuple[float, float, str]] = []
+                hypothesis_words: list[tuple[float, float, str, float | None]] = []
+                for seg in segments_iter:
+                    seg_text = (seg.text or "").strip()
+                    if not seg_text:
+                        continue
+                    seg_start = max(0.0, min(original_duration, float(seg.start)))
+                    seg_end = max(seg_start, min(original_duration, float(seg.end)))
+                    hypothesis_segments.append((seg_start, seg_end, seg_text))
+                    if use_word_timestamps or is_mixed_window:
+                        seg_words = getattr(seg, "words", None) or []
+                        for word in seg_words:
+                            word_text = (getattr(word, "word", "") or "").strip()
+                            if not word_text:
+                                continue
+                            probability = getattr(word, "probability", None)
+                            hypothesis_words.append(
+                                (
+                                    max(0.0, min(original_duration, float(word.start))),
+                                    max(0.0, min(original_duration, float(word.end))),
+                                    word_text,
+                                    float(probability) if probability is not None else None,
+                                )
+                            )
+                return hypothesis_segments, hypothesis_words
+
             segments_iter, info = model.transcribe(transcribe_audio, **kwargs)
-            collected: list[tuple[float, float, str]] = []
-            collected_words: list[tuple[float, float, str]] = []
-            for seg in segments_iter:
-                seg_text = (seg.text or "").strip()
-                if not seg_text:
-                    continue
-                seg_start = max(0.0, min(original_duration, float(seg.start)))
-                seg_end = max(seg_start, min(original_duration, float(seg.end)))
-                collected.append((seg_start, seg_end, seg_text))
-                if use_word_timestamps:
-                    seg_words = getattr(seg, "words", None) or []
-                    for w in seg_words:
-                        w_text = (getattr(w, "word", "") or "").strip()
-                        if w_text:
-                            collected_words.append((float(w.start), float(w.end), w_text))
+            collected, primary_words = _collect_hypothesis(segments_iter)
+            collected_words = [word[:3] for word in primary_words] if use_word_timestamps else []
+
+            if is_mixed_window and primary_words:
+                # Faster-Whisper picks one language token for each transcribe()
+                # call, even when language=None. Compare a Hindi candidate for
+                # this window, then keep only confident, time-aligned Devanagari
+                # words so an English decode cannot erase them or replace English
+                # technical terms wholesale.
+                hindi_kwargs = dict(kwargs)
+                hindi_kwargs["language"] = "hi"
+                hindi_kwargs["initial_prompt"] = _HINDI_SCRIPT_ANCHOR
+                try:
+                    hindi_iter, _ = model.transcribe(transcribe_audio, **hindi_kwargs)
+                    _, hindi_words = _collect_hypothesis(hindi_iter)
+                    selected_words, changed = _merge_mixed_hypothesis_words(
+                        primary_words,
+                        hindi_words,
+                    )
+                    if changed:
+                        collected = _segments_from_timed_words(selected_words)
+                        collected_words = [word[:3] for word in selected_words]
+                except Exception:
+                    logger.warning(
+                        "Hindi candidate decode failed for mixed Auto-Detect window; keeping the English candidate transcript.",
+                        exc_info=True,
+                    )
 
             dur_after_vad = getattr(info, "duration_after_vad", None)
             dur_after_vad_val = (
@@ -511,17 +708,23 @@ class SpeechEngine:
                     lang = "unknown"
                     prob = 0.0
                 elif lang == "unknown":
-                    joined = " ".join(s[2] for s in collected)
-                    if _DEVANAGARI_RE.search(joined):
-                        lang = "hi"
-                        prob = prob_map.get("hi", prob)
-                    elif is_final_recovery and decode_lang in PRIMARY_LANGUAGES:
-                        cand_prob = prob_map.get(decode_lang, 0.0)
-                        if session_prior_lang == decode_lang or (
-                            cand_prob >= 0.25 and bool(re.search(r"[A-Za-z]{2,}", joined))
-                        ):
-                            lang = decode_lang
-                            prob = cand_prob
+                    if is_final_recovery and decode_lang is None:
+                        raw_lang = getattr(info, "language", None) or "unknown"
+                        raw_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+                        resolved_lang, resolved_prob, _ = resolve_auto_language(
+                            top_lang=raw_lang,
+                            top_prob=raw_prob,
+                            all_language_probs=getattr(info, "all_language_probs", None),
+                            audio_duration_sec=(
+                                dur_after_vad_val
+                                if dur_after_vad_val is not None
+                                else original_duration
+                            ),
+                            session_prior_lang=session_prior_lang,
+                        )
+                        if resolved_lang != "unknown":
+                            lang = resolved_lang
+                            prob = resolved_prob
             else:
                 raw_lang = getattr(info, "language", None) or "unknown"
                 raw_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
@@ -536,9 +739,6 @@ class SpeechEngine:
                 if not collected:
                     lang = "unknown"
                     prob = 0.0
-                elif resolved_lang == "unknown" and _DEVANAGARI_RE.search(" ".join(s[2] for s in collected)):
-                    lang = "hi"
-                    prob = resolved_prob
                 else:
                     lang = resolved_lang
                     prob = resolved_prob
@@ -718,17 +918,20 @@ class StreamingTranscriptionSession:
         """Return True when enough new audio has arrived to justify a Whisper pass."""
         total_sec = self.current_stream_duration_sec
         window_dur = total_sec - self.window_start_sec
+        is_first_auto_window = (
+            self.language_hint == "auto" and self.last_transcribed_audio_sec == 0.0
+        )
         min_audio = (
-            max(settings.STREAM_MIN_AUDIO_SEC, 2.0)
-            if (self.language_hint == "auto" and self.last_transcribed_audio_sec == 0.0)
+            max(settings.STREAM_MIN_AUDIO_SEC, AUTO_FIRST_WINDOW_MIN_AUDIO_SEC)
+            if is_first_auto_window
             else settings.STREAM_MIN_AUDIO_SEC
         )
         if window_dur < min_audio:
             return False
 
         interval = settings.STREAM_INFERENCE_INTERVAL_SEC
-        if self.language_hint == "auto" and self.last_transcribed_audio_sec == 0.0:
-            interval = max(interval, 2.0)
+        if is_first_auto_window:
+            interval = max(interval, AUTO_FIRST_WINDOW_MIN_AUDIO_SEC)
         elif total_sec >= 45.0:
             interval = max(interval, 3.6)
         elif total_sec >= 15.0:
@@ -772,7 +975,15 @@ class StreamingTranscriptionSession:
             self.interim_text = ""
         self._overlap_retained = False
         self._window_anchors = []
-        return self._build_state(is_final=True, has_speech=bool(self.confirmed_text))
+        return self._build_state(
+            is_final=True,
+            has_speech=bool(self.confirmed_text),
+            allow_script_inference=(
+                self.language_hint == "hi"
+                or bool(self.lang_counts)
+                or _has_mixed_script(self.confirmed_text)
+            ),
+        )
 
     def process_window(self, force: bool = False, is_final: bool = False) -> TranscriptStateUpdate | None:
         """
@@ -786,6 +997,13 @@ class StreamingTranscriptionSession:
             self.decode_accumulated_audio(is_final=is_final)
             with self._data_lock:
                 total_sec = float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
+                first_auto_window_too_short = (
+                    self.language_hint == "auto"
+                    and self.last_transcribed_audio_sec == 0.0
+                    and total_sec - self.window_start_sec < AUTO_FIRST_WINDOW_MIN_AUDIO_SEC
+                )
+                if not is_final and first_auto_window_too_short:
+                    return None
                 if not is_final and not force and not self.should_run_inference():
                     return None
                 start_idx = max(0, int(round(self.window_start_sec * TARGET_SAMPLE_RATE)))
@@ -848,7 +1066,7 @@ class StreamingTranscriptionSession:
         if detected_lang and detected_lang not in ("unknown", "auto"):
             if self.language_hint != "auto":
                 accept_lang = True
-            elif detected_lang in PRIMARY_LANGUAGES and lang_prob >= 0.25:
+            elif detected_lang in PRIMARY_LANGUAGES and lang_prob >= SESSION_PRIOR_MIN_CONFIDENCE:
                 accept_lang = True
             elif lang_prob >= OTHER_LANG_MIN_CONFIDENCE:
                 accept_lang = True
@@ -868,14 +1086,21 @@ class StreamingTranscriptionSession:
                 return self._finalize_session()
             return self._build_state(is_final=False, has_speech=bool(self.confirmed_text))
 
+        hypothesis_text = " ".join(s[2] for s in abs_segments)
+        hypothesis_lang = detected_lang
+        if self.language_hint == "auto" and _has_mixed_script(hypothesis_text):
+            hypothesis_lang = "hi-en"
+        elif self.language_hint == "auto" and _DEVANAGARI_RE.search(hypothesis_text):
+            hypothesis_lang = "hi"
+
         # Preserve prior stabilized segment(s) in their native script when a
         # cross-language switch occurs (e.g. English intro followed by Hindi)
         # so Whisper does not drop or phonetically transliterate the earlier segment.
         if (
             self.language_hint == "auto"
             and self.prev_hypothesis_segments
-            and self.prev_hypothesis_lang not in ("unknown", "", detected_lang)
-            and detected_lang != "unknown"
+            and self.prev_hypothesis_lang not in ("unknown", "", hypothesis_lang)
+            and hypothesis_lang not in ("unknown", "")
         ):
             safe_switch_cutoff = total_sec - 1.5
             preserved: list[tuple[float, float, str]] = []
@@ -928,14 +1153,19 @@ class StreamingTranscriptionSession:
                             "audio_pcm": tail_pcm,
                             "language_hint": (
                                 detected_lang
-                                if detected_lang in PRIMARY_LANGUAGES
+                                if self.language_hint != "auto"
+                                and detected_lang in PRIMARY_LANGUAGES
                                 else self.language_hint
                             ),
                             "initial_prompt": None,
                             "beam_size": beam_size,
                             "allow_vad_fallback": True,
                         }
-                        if self._supports_prior_lang_kw and detected_lang in PRIMARY_LANGUAGES:
+                        if (
+                            self._supports_prior_lang_kw
+                            and self.language_hint != "auto"
+                            and detected_lang in PRIMARY_LANGUAGES
+                        ):
                             tail_kwargs["session_prior_lang"] = detected_lang
                         tail_segs, tail_lang, tail_prob = self.engine.transcribe_window(
                             **tail_kwargs
@@ -943,9 +1173,18 @@ class StreamingTranscriptionSession:
                         if tail_lang and tail_lang not in ("unknown", "auto"):
                             detected_lang = tail_lang
                             lang_prob = tail_prob
-                            self.lang_counts[detected_lang] += 1
-                            self.last_language = detected_lang
-                            self.last_language_probability = round(lang_prob, 3)
+                            tail_accept = (
+                                self.language_hint != "auto"
+                                or (
+                                    tail_lang in PRIMARY_LANGUAGES
+                                    and tail_prob >= SESSION_PRIOR_MIN_CONFIDENCE
+                                )
+                                or tail_prob >= OTHER_LANG_MIN_CONFIDENCE
+                            )
+                            if tail_accept:
+                                self.lang_counts[detected_lang] += 1
+                                self.last_language = detected_lang
+                                self.last_language_probability = round(lang_prob, 3)
                         abs_segments = [
                             (self.window_start_sec + s, self.window_start_sec + e, text)
                             for s, e, text in tail_segs
@@ -968,12 +1207,16 @@ class StreamingTranscriptionSession:
                 )
             self.interim_text = ""
             self.prev_hypothesis_segments = []
-            self.prev_hypothesis_lang = detected_lang
+            self.prev_hypothesis_lang = hypothesis_lang
             self.window_start_sec = total_sec
             self._overlap_retained = False
             self._window_anchors = []
             self.finalized = True
-            return self._build_state(is_final=True, has_speech=True)
+            return self._build_state(
+                is_final=True,
+                has_speech=True,
+                allow_script_inference=accept_lang or _has_mixed_script(self.confirmed_text),
+            )
 
         # Commit ONLY complete stabilized segments (never slice inside a single active segment)
         safe_cutoff_sec = total_sec - settings.STREAM_COMMIT_MARGIN_SEC
@@ -1166,16 +1409,37 @@ class StreamingTranscriptionSession:
             remaining_segments = abs_segments
 
         self.prev_hypothesis_segments = remaining_segments
-        self.prev_hypothesis_lang = detected_lang
+        self.prev_hypothesis_lang = (
+            hypothesis_lang
+            if accept_lang
+            or (detected_lang in PRIMARY_LANGUAGES and lang_prob >= PRIMARY_MIN_CONFIDENCE)
+            or hypothesis_lang == "hi-en"
+            else "unknown"
+        )
         self.interim_text = " ".join(s[2] for s in remaining_segments).strip()
-        return self._build_state(is_final=False, has_speech=True)
+        return self._build_state(
+            is_final=False,
+            has_speech=True,
+            allow_script_inference=accept_lang
+            or _has_mixed_script(_append_text_segment(self.confirmed_text, self.interim_text)),
+        )
 
-    def _build_state(self, is_final: bool, has_speech: bool) -> TranscriptStateUpdate:
+    def _build_state(
+        self,
+        is_final: bool,
+        has_speech: bool,
+        allow_script_inference: bool | None = None,
+    ) -> TranscriptStateUpdate:
         full_text = _append_text_segment(self.confirmed_text, self.interim_text)
+        if allow_script_inference is None:
+            allow_script_inference = (
+                self.language_hint == "hi" or bool(self.lang_counts) or _has_mixed_script(full_text)
+            )
         primary_lang, detected_langs = classify_mixed_language(
             text=full_text,
             lang_counts=self.lang_counts,
             fallback_lang=self.last_language,
+            allow_script_inference=allow_script_inference,
         )
         return TranscriptStateUpdate(
             confirmed_text=self.confirmed_text,

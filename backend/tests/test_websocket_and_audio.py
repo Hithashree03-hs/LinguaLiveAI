@@ -252,7 +252,7 @@ def test_websocket_streaming_lifecycle_and_error_handling(
 
     monkeypatch.setattr(ws_module.speech_engine, "transcribe_window", fake_transcribe_window)
 
-    webm_bytes = _build_webm_opus_bytes(duration_sec=2.4, silent=False)
+    webm_bytes = _build_webm_opus_bytes(duration_sec=3.4, silent=False)
     split_point = len(webm_bytes) // 2
 
     with client.websocket_connect("/api/ws/transcribe?language=auto") as ws:
@@ -475,7 +475,7 @@ def test_transcribe_window_vad_threshold_and_fallback_retry() -> None:
     session_engine = SpeechEngine()
     session_model = RecordingFakeModel(strip_vad=True)
     session_engine._model = session_model  # type: ignore[assignment]
-    session = StreamingTranscriptionSession(engine=session_engine)
+    session = StreamingTranscriptionSession(language_hint="en", engine=session_engine)
     session._pcm = audible_pcm.copy()
 
     interim_state = session.process_window(force=True, is_final=False)
@@ -629,8 +629,8 @@ def test_transcribe_window_auto_detect_and_explicit_mode(
             self.transcribe_calls.append(kwargs)
             seg = SimpleNamespace(start=0.0, end=2.0, text=" Testing English recovery")
             return [seg], SimpleNamespace(
-                language=kwargs.get("language") or "en",
-                language_probability=0.85,
+                language=kwargs.get("language") or "unknown",
+                language_probability=0.85 if kwargs.get("language") else 0.0,
                 duration_after_vad=2.0,
             )
 
@@ -655,17 +655,19 @@ def test_transcribe_window_auto_detect_and_explicit_mode(
     segs, lang, prob = auto_engine.transcribe_window(audible_pcm, language_hint="auto")
     assert len(auto_model.detect_calls) == 1
     assert auto_model.transcribe_calls[0]["language"] == "en"
+    assert auto_model.transcribe_calls[0]["initial_prompt"] is None
     assert lang == "en"
     assert segs == [(0.0, 2.0, "Testing English recovery")]
 
     # 2. Auto-detect recovers Hindi when unsupported top guess obscures Hindi
-    hi_auto_model = NativeFakeModel(("zh", 0.42, [("zh", 0.42), ("hi", 0.31), ("en", 0.06)]))
+    hi_auto_model = NativeFakeModel(("zh", 0.42, [("zh", 0.42), ("hi", 0.40), ("en", 0.06)]))
     auto_engine._model = hi_auto_model  # type: ignore[assignment]
     _, lang_hi_rec, _ = auto_engine.transcribe_window(audible_pcm, language_hint="auto")
     assert hi_auto_model.transcribe_calls[0]["language"] == "hi"
     assert lang_hi_rec == "hi"
 
-    # 3. Rejected unsupported / noisy prediction NEVER decodes with raw_lang ('hu'/'nn') on intermediate OR final
+    # 3. Rejected unsupported / noisy predictions defer live decoding and use no
+    #    language constraint on the final recovery pass.
     noisy_model = NativeFakeModel(("nn", 0.62, [("nn", 0.62), ("en", 0.14), ("cy", 0.04)]))
     auto_engine._model = noisy_model  # type: ignore[assignment]
     segs_n_mid, lang_n_mid, _ = auto_engine.transcribe_window(
@@ -682,12 +684,14 @@ def test_transcribe_window_auto_detect_and_explicit_mode(
         language_hint="auto",
         allow_vad_fallback=True,
     )
-    assert segs_n_fin == []
+    assert segs_n_fin == [(0.0, 2.0, "Testing English recovery")]
     assert lang_n_fin == "unknown"
-    assert len(noisy_model.transcribe_calls) == 0  # Does NOT force noisy audio to English!
+    assert len(noisy_model.transcribe_calls) == 1
+    assert noisy_model.transcribe_calls[0]["language"] is None
+    assert noisy_model.transcribe_calls[0]["initial_prompt"] is None
 
-    # 4. Weak final clip with plausible English recovery recovers cleanly without decoding with 'hu'
-    weak_en_model = NativeFakeModel(("hu", 0.39, [("hu", 0.39), ("en", 0.27), ("hi", 0.04)]))
+    # 4. An unsupported top guess can recover through moderate English evidence.
+    weak_en_model = NativeFakeModel(("hu", 0.39, [("hu", 0.39), ("en", 0.36), ("hi", 0.04)]))
     auto_engine._model = weak_en_model  # type: ignore[assignment]
     segs_w, lang_w, _ = auto_engine.transcribe_window(
         audible_pcm,
@@ -707,6 +711,14 @@ def test_transcribe_window_auto_detect_and_explicit_mode(
     assert explicit_model.transcribe_calls[0]["language"] == "hi"
     assert lang_hi == "hi"
 
+    explicit_en_engine = SpeechEngine()
+    explicit_en_model = NativeFakeModel(("hi", 0.99, [("hi", 0.99)]))
+    explicit_en_engine._model = explicit_en_model  # type: ignore[assignment]
+    _, lang_en, _ = explicit_en_engine.transcribe_window(audible_pcm, language_hint="en")
+    assert len(explicit_en_model.detect_calls) == 0
+    assert explicit_en_model.transcribe_calls[0]["language"] == "en"
+    assert lang_en == "en"
+
     # 6. VAD-empty intermediate window returns immediately without calling detect_language or transcribe
     monkeypatch.setattr(speech_service, "get_speech_timestamps", lambda audio, opts: [])
     empty_vad_model = NativeFakeModel(("en", 0.33, [("en", 0.33)]))
@@ -720,6 +732,939 @@ def test_transcribe_window_auto_detect_and_explicit_mode(
     assert lang_empty == "unknown"
     assert len(empty_vad_model.detect_calls) == 0
     assert len(empty_vad_model.transcribe_calls) == 0
+
+
+def test_english_audio_with_weak_hindi_probability_does_not_force_hindi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import _HINDI_SCRIPT_ANCHOR, SpeechEngine
+
+    class WeakHindiModel:
+        def __init__(self) -> None:
+            self.transcribe_calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return "en", 0.43, [("en", 0.43), ("hi", 0.28)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            if kwargs.get("language") == "hi":
+                words = [
+                    SimpleNamespace(start=0.0, end=0.9, word="\u0917\u0941\u0921", probability=0.31),
+                    SimpleNamespace(start=1.0, end=1.8, word="\u092e\u0949\u0930\u094d\u0928\u093f\u0902\u0917", probability=0.29),
+                ]
+                text = "\u0917\u0941\u0921 \u092e\u0949\u0930\u094d\u0928\u093f\u0902\u0917"
+            else:
+                words = [
+                    SimpleNamespace(start=0.0, end=0.9, word="Good", probability=0.96),
+                    SimpleNamespace(start=1.0, end=1.8, word="morning", probability=0.97),
+                ]
+                text = "English audio words"
+            return [SimpleNamespace(start=0.0, end=2.5, text=text, words=words)], SimpleNamespace(
+                language="en", language_probability=0.95, duration_after_vad=2.5
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+
+    model = WeakHindiModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+    audio = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+
+    segments, lang, _ = engine.transcribe_window(audio, language_hint="auto")
+
+    assert segments == [(0.0, 2.5, "English audio words")]
+    assert lang == "en"
+    assert [call["language"] for call in model.transcribe_calls] == ["en", "hi"]
+    assert model.transcribe_calls[0]["initial_prompt"] != _HINDI_SCRIPT_ANCHOR
+    assert model.transcribe_calls[1]["initial_prompt"] == _HINDI_SCRIPT_ANCHOR
+
+    monkeypatch.setattr(
+        speech_service,
+        "resolve_auto_language",
+        lambda **kwargs: ("hi", 0.88, False),
+    )
+    weak_segments, weak_lang, _ = engine.transcribe_window(audio, language_hint="auto")
+    assert weak_segments == [(0.0, 2.5, "English audio words")]
+    assert weak_lang == "unknown"
+    assert len(model.transcribe_calls) == 4
+    assert [call["language"] for call in model.transcribe_calls[2:]] == ["en", "hi"]
+    assert model.transcribe_calls[2]["initial_prompt"] is None
+    assert model.transcribe_calls[3]["initial_prompt"] == _HINDI_SCRIPT_ANCHOR
+
+
+@pytest.mark.parametrize(
+    ("detect_result", "case_name"),
+    [
+        pytest.param(
+            ("en", 0.45, [("en", 0.45), ("hi", 0.40)]),
+            "Hindi at the beginning, English in the middle",
+            id="hindi-then-english",
+        ),
+        pytest.param(
+            ("en", 0.42, [("en", 0.42), ("hi", 0.38)]),
+            "English at the beginning, Hindi at the end",
+            id="english-then-hindi",
+        ),
+        pytest.param(
+            ("hi", 0.38, [("hi", 0.38), ("en", 0.36), ("ur", 0.05)]),
+            "multiple Hindi-English switches",
+            id="multiple-switches",
+        ),
+    ],
+)
+def test_auto_hinglish_windows_use_separate_language_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+    detect_result: tuple[str, float, list[tuple[str, float]]],
+    case_name: str,
+) -> None:
+    """Logic test: mixed probability profiles do not pin Whisper to either language."""
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine
+
+    class MixedWindowModel:
+        def __init__(self) -> None:
+            self.transcribe_calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return detect_result
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            return [SimpleNamespace(start=0.0, end=2.5, text="Decoder policy probe")], SimpleNamespace(
+                language="en", language_probability=0.9, duration_after_vad=2.5
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = MixedWindowModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+
+    segments, _, _ = engine.transcribe_window(
+        np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05,
+        language_hint="auto",
+    )
+
+    assert segments == [(0.0, 2.5, "Decoder policy probe")], case_name
+    assert model.transcribe_calls[0]["task"] == "transcribe"
+    assert model.transcribe_calls[0]["language"] == "en"
+    assert model.transcribe_calls[0]["initial_prompt"] is None
+    assert model.transcribe_calls[0]["condition_on_previous_text"] is False
+    assert model.transcribe_calls[0]["word_timestamps"] is True
+
+
+@pytest.mark.parametrize(
+    ("primary_words", "hindi_words", "expected"),
+    [
+        pytest.param(
+            [
+                ("aaj", 0.00, 0.30, 0.66),
+                ("we", 0.32, 0.50, 0.96),
+                ("are", 0.52, 0.70, 0.96),
+                ("testing", 0.72, 1.05, 0.94),
+                ("the", 1.07, 1.18, 0.93),
+                ("live", 1.20, 1.45, 0.91),
+                ("transcription", 1.47, 1.98, 0.92),
+                ("application", 2.00, 2.60, 0.97),
+                ("aur", 2.63, 2.88, 0.62),
+                ("iska", 2.90, 3.18, 0.60),
+                ("dashboard.", 3.20, 3.65, 0.97),
+            ],
+            [
+                ("आज", 0.00, 0.30, 0.88),
+                ("वी", 0.32, 0.50, 0.72),
+                ("आर", 0.52, 0.70, 0.72),
+                ("टेस्टिंग", 0.72, 1.05, 0.76),
+                ("द", 1.07, 1.18, 0.72),
+                ("लाइव", 1.20, 1.45, 0.71),
+                ("ट्रांसक्रिप्शन", 1.47, 1.98, 0.75),
+                ("एप्लिकेशन", 2.00, 2.60, 0.73),
+                ("और", 2.63, 2.88, 0.89),
+                ("इसका", 2.90, 3.18, 0.87),
+                ("डैशबोर्ड.", 3.20, 3.65, 0.74),
+            ],
+            "आज we are testing the live transcription application और इसका dashboard.",
+            id="hindi-english-hindi-with-technical-terms",
+        ),
+        pytest.param(
+            [
+                ("Good", 0.00, 0.25, 0.98),
+                ("morning,", 0.27, 0.62, 0.97),
+                ("we", 0.65, 0.82, 0.97),
+                ("will", 0.84, 1.05, 0.96),
+                ("review", 1.07, 1.40, 0.95),
+                ("dashboard", 1.42, 1.95, 0.97),
+                ("aaj", 1.98, 2.26, 0.61),
+                ("hum", 2.28, 2.52, 0.55),
+                ("meeting", 2.54, 2.98, 0.96),
+                ("start", 3.00, 3.35, 0.96),
+                ("karenge.", 3.37, 3.75, 0.58),
+            ],
+            [
+                ("गुड", 0.00, 0.25, 0.68),
+                ("मॉर्निंग,", 0.27, 0.62, 0.68),
+                ("वी", 0.65, 0.82, 0.68),
+                ("विल", 0.84, 1.05, 0.68),
+                ("रिव्यू", 1.07, 1.40, 0.68),
+                ("डैशबोर्ड", 1.42, 1.95, 0.68),
+                ("आज", 1.98, 2.26, 0.88),
+                ("हम", 2.28, 2.52, 0.86),
+                ("मीटिंग", 2.54, 2.98, 0.72),
+                ("स्टार्ट", 3.00, 3.35, 0.70),
+                ("करेंगे.", 3.37, 3.75, 0.87),
+            ],
+            "Good morning, we will review dashboard आज हम meeting start करेंगे.",
+            id="english-first-hindi-at-end",
+        ),
+        pytest.param(
+            [
+                ("aaj", 0.00, 0.28, 0.60),
+                ("we", 0.30, 0.48, 0.96),
+                ("need", 0.50, 0.78, 0.96),
+                ("to", 0.80, 0.91, 0.96),
+                ("update", 0.93, 1.28, 0.97),
+                ("settings", 1.30, 1.70, 0.97),
+                ("aur", 1.72, 1.96, 0.59),
+                ("phir", 1.98, 2.24, 0.58),
+                ("test", 2.26, 2.55, 0.97),
+                ("karna", 2.57, 2.90, 0.58),
+                ("hai", 2.92, 3.10, 0.56),
+                ("before", 3.12, 3.40, 0.97),
+                ("deployment.", 3.42, 3.92, 0.97),
+            ],
+            [
+                ("आज", 0.00, 0.28, 0.88),
+                ("वी", 0.30, 0.48, 0.68),
+                ("नीड", 0.50, 0.78, 0.68),
+                ("टू", 0.80, 0.91, 0.68),
+                ("अपडेट", 0.93, 1.28, 0.70),
+                ("सेटिंग्स", 1.30, 1.70, 0.70),
+                ("और", 1.72, 1.96, 0.88),
+                ("फिर", 1.98, 2.24, 0.88),
+                ("टेस्ट", 2.26, 2.55, 0.70),
+                ("करना", 2.57, 2.90, 0.87),
+                ("है", 2.92, 3.10, 0.87),
+                ("बिफोर", 3.12, 3.40, 0.68),
+                ("डिप्लॉयमेंट.", 3.42, 3.92, 0.68),
+            ],
+            "आज we need to update settings और फिर test करना है before deployment.",
+            id="multiple-language-switches",
+        ),
+        pytest.param(
+            [
+                ("Please", 0.00, 0.32, 0.97),
+                ("join", 0.34, 0.62, 0.97),
+                ("the", 0.64, 0.75, 0.95),
+                ("meeting,", 0.77, 1.20, 0.97),
+                ("doston.", 1.22, 1.58, 0.57),
+            ],
+            [
+                ("प्लीज़", 0.00, 0.32, 0.65),
+                ("जॉइन", 0.34, 0.62, 0.65),
+                ("द", 0.64, 0.75, 0.65),
+                ("मीटिंग,", 0.77, 1.20, 0.70),
+                ("दोस्तों.", 1.22, 1.58, 0.88),
+            ],
+            "Please join the meeting, दोस्तों.",
+            id="hindi-word-in-english-sentence",
+        ),
+        pytest.param(
+            [
+                ("hum", 0.00, 0.28, 0.59),
+                ("dashboard", 0.30, 0.76, 0.97),
+                ("par", 0.78, 1.02, 0.58),
+                ("settings", 1.04, 1.43, 0.96),
+                ("update", 1.45, 1.80, 0.97),
+                ("karenge.", 1.82, 2.20, 0.60),
+            ],
+            [
+                ("हम", 0.00, 0.28, 0.88),
+                ("डैशबोर्ड", 0.30, 0.76, 0.72),
+                ("पर", 0.78, 1.02, 0.88),
+                ("सेटिंग्स", 1.04, 1.43, 0.71),
+                ("अपडेट", 1.45, 1.80, 0.72),
+                ("करेंगे.", 1.82, 2.20, 0.89),
+            ],
+            "हम dashboard पर settings update करेंगे.",
+            id="english-technical-terms-in-hindi-sentence",
+        ),
+    ],
+)
+def test_auto_mixed_decode_fuses_script_candidates_by_word_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+    primary_words: list[tuple[str, float, float, float]],
+    hindi_words: list[tuple[str, float, float, float]],
+    expected: str,
+) -> None:
+    """Logic test for script-aware fusion; mocked words do not prove acoustic accuracy."""
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import _HINDI_SCRIPT_ANCHOR, SpeechEngine
+
+    def make_segment(words: list[tuple[str, float, float, float]]):
+        word_objects = [
+            SimpleNamespace(start=start, end=end, word=text, probability=probability)
+            for text, start, end, probability in words
+        ]
+        phrase = " ".join(text for text, _, _, _ in words)
+        return [
+            SimpleNamespace(
+                start=words[0][1],
+                end=words[-1][2],
+                text=phrase,
+                words=word_objects,
+            )
+        ]
+
+    class DualHypothesisModel:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return "en", 0.58, [("en", 0.58), ("hi", 0.31), ("ur", 0.02)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.calls.append(kwargs)
+            chosen_words = hindi_words if kwargs.get("language") == "hi" else primary_words
+            duration = len(audio_pcm) / 16000.0
+            return make_segment(chosen_words), SimpleNamespace(
+                language="en",
+                language_probability=0.9,
+                duration_after_vad=min(duration, 5.0),
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = DualHypothesisModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+
+    segments, _, _ = engine.transcribe_window(
+        np.ones(int(5.0 * 16000), dtype=np.float32) * 0.05,
+        language_hint="auto",
+    )
+
+    assert " ".join(text for _, _, text in segments) == expected
+    assert [call["language"] for call in model.calls] == ["en", "hi"]
+    assert model.calls[0]["initial_prompt"] is None
+    assert model.calls[1]["initial_prompt"] == _HINDI_SCRIPT_ANCHOR
+    assert all(call["task"] == "transcribe" for call in model.calls)
+    assert all(call["condition_on_previous_text"] is False for call in model.calls)
+    assert all(call["word_timestamps"] is True for call in model.calls)
+
+
+def test_final_mixed_audio_tail_keeps_hindi_script_without_duplicate_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logic test for dual-hypothesis finalization; no acoustic accuracy claim."""
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine
+
+    class MixedTailModel:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return "en", 0.58, [("en", 0.58), ("hi", 0.31)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.calls.append(kwargs)
+            source = (
+                [("आज", 0.0, 0.32, 0.90), ("वी", 0.35, 0.58, 0.7), ("आर", 0.60, 0.86, 0.7), ("टेस्टिंग.", 0.88, 1.40, 0.72)]
+                if kwargs.get("language") == "hi"
+                else [("aaj", 0.0, 0.32, 0.58), ("we", 0.35, 0.58, 0.96), ("are", 0.60, 0.86, 0.96), ("testing.", 0.88, 1.40, 0.96)]
+            )
+            words = [
+                SimpleNamespace(start=start, end=end, word=text, probability=probability)
+                for text, start, end, probability in source
+            ]
+            return [
+                SimpleNamespace(
+                    start=0.0,
+                    end=1.4,
+                    text=" ".join(item[0] for item in source),
+                    words=words,
+                )
+            ], SimpleNamespace(language="en", language_probability=0.9, duration_after_vad=3.0)
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = MixedTailModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+    session = StreamingTranscriptionSession(language_hint="auto", engine=engine)
+    session._pcm = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+
+    update = session.process_window(force=True, is_final=True)
+
+    assert update is not None
+    assert update.full_text == "आज we are testing."
+    assert update.language == "hi-en"
+    assert [call["language"] for call in model.calls] == ["en", "hi"]
+    assert all(call["vad_filter"] is True for call in model.calls)
+    assert all(call["word_timestamps"] is True for call in model.calls)
+
+
+def test_english_only_auto_detect_keeps_english_decoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine
+
+    class EnglishModel:
+        def __init__(self) -> None:
+            self.transcribe_kwargs: dict = {}
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return "en", 0.88, [("en", 0.88), ("hi", 0.02)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_kwargs = kwargs
+            return [SimpleNamespace(start=0.0, end=2.5, text="Good morning everyone")], SimpleNamespace(
+                language="en", language_probability=0.9, duration_after_vad=2.5
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = EnglishModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+
+    segments, lang, _ = engine.transcribe_window(
+        np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05,
+        language_hint="auto",
+    )
+
+    assert segments == [(0.0, 2.5, "Good morning everyone")]
+    assert lang == "en"
+    assert model.transcribe_kwargs["language"] == "en"
+    assert model.transcribe_kwargs["initial_prompt"] is None
+
+
+def test_auto_language_choice_adapts_across_longer_recording_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logic test: a confirmed English opener does not force mixed or Hindi tail windows."""
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import _HINDI_SCRIPT_ANCHOR, SpeechEngine
+
+    class WindowSequenceModel:
+        def __init__(self) -> None:
+            self.results = [
+                ("en", 0.88, [("en", 0.88), ("hi", 0.03)]),
+                ("en", 0.44, [("en", 0.44), ("hi", 0.40)]),
+                ("hi", 0.82, [("hi", 0.82), ("en", 0.05)]),
+            ]
+            self.detect_calls = 0
+            self.transcribe_calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            self.detect_calls += 1
+            return self.results.pop(0)
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            return [SimpleNamespace(start=0.0, end=2.5, text="Window probe")], SimpleNamespace(
+                language="en", language_probability=0.9, duration_after_vad=2.5
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = WindowSequenceModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+    audio_windows = [
+        np.ones(int(seconds * 16000), dtype=np.float32) * 0.05
+        for seconds in (8.0, 11.0, 7.0)
+    ]
+
+    engine.transcribe_window(audio_windows[0], language_hint="auto")
+    engine.transcribe_window(audio_windows[1], language_hint="auto", session_prior_lang="en")
+    engine.transcribe_window(audio_windows[2], language_hint="auto", session_prior_lang="en")
+
+    assert model.detect_calls == 3
+    assert model.transcribe_calls[0]["language"] == "en"
+    assert model.transcribe_calls[1]["language"] == "en"
+    assert model.transcribe_calls[1]["initial_prompt"] is None
+    assert model.transcribe_calls[2]["language"] == "hi"
+
+
+def test_ambiguous_auto_final_decode_uses_language_neutral_without_hindi_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine
+
+    class AmbiguousModel:
+        def __init__(self) -> None:
+            self.transcribe_calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return "ur", 0.40, [("ur", 0.40), ("hi", 0.28), ("en", 0.20)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            return [SimpleNamespace(start=0.0, end=2.5, text="Usable uncertain transcript")], SimpleNamespace(
+                language="unknown", language_probability=0.0, duration_after_vad=2.5
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = AmbiguousModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+    audio = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+
+    segments, lang, _ = engine.transcribe_window(
+        audio,
+        language_hint="auto",
+        allow_vad_fallback=True,
+    )
+
+    assert segments == [(0.0, 2.5, "Usable uncertain transcript")]
+    assert lang == "unknown"
+    assert model.transcribe_calls[0]["language"] is None
+    assert model.transcribe_calls[0]["initial_prompt"] is None
+
+
+def test_uncertain_devanagari_decode_does_not_promote_session_to_hindi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import _HINDI_SCRIPT_ANCHOR, SpeechEngine
+
+    class UncertainHindiModel:
+        def __init__(self) -> None:
+            self.transcribe_calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return "hi", 0.42, [("hi", 0.42), ("en", 0.18)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            if kwargs.get("language") == "hi":
+                words = [
+                    SimpleNamespace(start=0.0, end=1.1, word="\u0928\u092e\u0938\u094d\u0924\u0947", probability=0.88),
+                    SimpleNamespace(start=1.2, end=2.0, word="\u0926\u094b\u0938\u094d\u0924", probability=0.86),
+                ]
+                text = "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u094b\u0938\u094d\u0924"
+            else:
+                words = [
+                    SimpleNamespace(start=0.0, end=1.1, word="namaste", probability=0.55),
+                    SimpleNamespace(start=1.2, end=2.0, word="dost", probability=0.52),
+                ]
+                text = "namaste dost"
+            return [SimpleNamespace(start=0.0, end=2.0, text=text, words=words)], SimpleNamespace(
+                language="en", language_probability=0.42, duration_after_vad=2.5
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = UncertainHindiModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+    session = StreamingTranscriptionSession(language_hint="auto", engine=engine)
+    session._pcm = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+
+    update = session.process_window(force=True, is_final=False)
+
+    assert update is not None
+    assert update.full_text == "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u094b\u0938\u094d\u0924"
+    assert update.language == "auto"
+    assert session.lang_counts == {}
+    assert session.last_language == "auto"
+    assert session.prev_hypothesis_lang == "hi"
+    assert [call["language"] for call in model.transcribe_calls] == ["en", "hi"]
+    assert model.transcribe_calls[0]["initial_prompt"] is None
+    assert model.transcribe_calls[1]["initial_prompt"] == _HINDI_SCRIPT_ANCHOR
+
+
+def test_finalization_keeps_usable_text_when_auto_language_is_uncertain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine
+
+    class UncertainFinalModel:
+        def __init__(self) -> None:
+            self.transcribe_calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return "ur", 0.40, [("ur", 0.40), ("hi", 0.28), ("en", 0.20)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            return [SimpleNamespace(start=0.0, end=2.5, text="Usable final transcript")], SimpleNamespace(
+                language="unknown", language_probability=0.0, duration_after_vad=2.5
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = UncertainFinalModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+    session = StreamingTranscriptionSession(language_hint="auto", engine=engine)
+    session._pcm = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+
+    update = session.process_window(force=True, is_final=True)
+
+    assert update is not None
+    assert update.is_final is True
+    assert update.full_text == "Usable final transcript"
+    assert update.language == "auto"
+    assert session.lang_counts == {}
+    assert model.transcribe_calls[0]["language"] is None
+    assert model.transcribe_calls[0]["initial_prompt"] is None
+
+
+def test_uncertain_intermediate_does_not_lock_session_and_strong_english_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine, resolve_auto_language
+
+    class SequenceModel:
+        def __init__(self) -> None:
+            self.results = [
+                ("hi", 0.42, [("hi", 0.42), ("en", 0.18)]),
+                ("en", 0.82, [("en", 0.82), ("hi", 0.04)]),
+                ("en", 0.82, [("en", 0.82), ("hi", 0.04)]),
+            ]
+            self.transcribe_calls: list[dict] = []
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return self.results.pop(0)
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            if len(self.transcribe_calls) == 1:
+                return [SimpleNamespace(start=0.0, end=1.2, text="\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u094b\u0938\u094d\u0924")], SimpleNamespace(
+                    language="hi", language_probability=0.42, duration_after_vad=2.5
+                )
+            return [SimpleNamespace(start=0.0, end=4.0, text="Clear English words")], SimpleNamespace(
+                language="en", language_probability=0.9, duration_after_vad=4.0
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+
+    model = SequenceModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+    session = StreamingTranscriptionSession(language_hint="auto", engine=engine)
+    session._pcm = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+
+    uncertain_update = session.process_window(force=True, is_final=False)
+
+    assert uncertain_update is not None
+    assert uncertain_update.full_text == "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u094b\u0938\u094d\u0924"
+    assert uncertain_update.language == "auto"
+    assert session.lang_counts == {}
+    assert session.last_language == "auto"
+    assert model.transcribe_calls[0]["language"] == "en"
+    assert "session_prior_lang" not in model.transcribe_calls[0]
+    assert model.transcribe_calls[0]["initial_prompt"] is None
+
+    session._pcm = np.ones(int(5.0 * 16000), dtype=np.float32) * 0.05
+    english_update = session.process_window(force=True, is_final=False)
+
+    assert english_update is not None
+    assert model.transcribe_calls[1]["language"] == "en"
+    assert session.lang_counts == {"en": 1}
+    assert session.last_language == "en"
+    assert "session_prior_lang" not in model.transcribe_calls[1]
+
+    final_update = session.process_window(force=True, is_final=True)
+    assert final_update is not None
+    assert "Clear English words" in final_update.full_text
+    assert "\u0928\u092e\u0938\u094d\u0924\u0947" in final_update.full_text
+    assert final_update.language == "hi-en"
+
+    prior_overridden, _, _ = resolve_auto_language(
+        top_lang="en",
+        top_prob=0.68,
+        all_language_probs=[("en", 0.68), ("hi", 0.20)],
+        audio_duration_sec=3.0,
+        session_prior_lang="hi",
+    )
+    assert prior_overridden == "en"
+
+
+def test_auto_detect_waits_for_three_seconds_and_two_seconds_of_speech(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine
+
+    class WindowCounter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe_window(self, **kwargs):
+            self.calls += 1
+            return [(0.0, 2.0, "English words")], "en", 0.9
+
+    window_counter = WindowCounter()
+    session = StreamingTranscriptionSession(language_hint="auto", engine=window_counter)  # type: ignore[arg-type]
+    session._pcm = np.ones(int(2.99 * 16000), dtype=np.float32) * 0.05
+    assert session.should_run_inference() is False
+    assert session.process_window(force=True, is_final=False) is None
+    assert window_counter.calls == 0
+    session._pcm = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+    assert session.should_run_inference() is True
+    assert session.process_window(force=True, is_final=False) is not None
+    assert window_counter.calls == 1
+
+    class DetectionCounter:
+        def __init__(self) -> None:
+            self.detect_calls = 0
+
+        def detect_language(self, audio=None, vad_filter=False):
+            self.detect_calls += 1
+            return "en", 0.8, [("en", 0.8)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            raise AssertionError("transcribe should wait for enough usable speech")
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": int(1.5 * 16000)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio[: int(1.5 * 16000)]], chunks),
+    )
+    model = DetectionCounter()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+
+    segments, lang, _ = engine.transcribe_window(
+        np.ones(int(6.0 * 16000), dtype=np.float32) * 0.05,
+        language_hint="auto",
+        allow_vad_fallback=False,
+    )
+
+    assert segments == []
+    assert lang == "unknown"
+    assert model.detect_calls == 0
+
+
+def test_explicit_hindi_mode_keeps_hindi_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import _HINDI_SCRIPT_ANCHOR, SpeechEngine
+
+    class HindiModel:
+        def __init__(self) -> None:
+            self.detect_calls = 0
+            self.transcribe_kwargs: dict = {}
+
+        def detect_language(self, audio=None, vad_filter=False):
+            self.detect_calls += 1
+            return "en", 0.99, [("en", 0.99)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_kwargs = kwargs
+            return [SimpleNamespace(start=0.0, end=2.5, text="\u0928\u092e\u0938\u094d\u0924\u0947")], SimpleNamespace(
+                language="hi", language_probability=0.9, duration_after_vad=2.5
+            )
+
+    model = HindiModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    audio = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+
+    segments, lang, _ = engine.transcribe_window(audio, language_hint="hi")
+
+    assert model.detect_calls == 0
+    assert model.transcribe_kwargs["language"] == "hi"
+    assert model.transcribe_kwargs["initial_prompt"] == _HINDI_SCRIPT_ANCHOR
+    assert lang == "hi"
+    assert segments[0][2] == "\u0928\u092e\u0938\u094d\u0924\u0947"
+
+
+def test_genuine_auto_hindi_still_returns_devanagari(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import _HINDI_SCRIPT_ANCHOR, SpeechEngine
+
+    class HindiModel:
+        def __init__(self) -> None:
+            self.transcribe_kwargs: dict = {}
+
+        def detect_language(self, audio=None, vad_filter=False):
+            return "hi", 0.88, [("hi", 0.88), ("en", 0.05)]
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_kwargs = kwargs
+            return [SimpleNamespace(start=0.0, end=2.5, text="\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u094b\u0938\u094d\u0924")], SimpleNamespace(
+                language="hi", language_probability=0.9, duration_after_vad=2.5
+            )
+
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], chunks),
+    )
+    model = HindiModel()
+    engine = SpeechEngine()
+    engine._model = model  # type: ignore[assignment]
+
+    segments, lang, _ = engine.transcribe_window(
+        np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05,
+        language_hint="auto",
+    )
+
+    assert lang == "hi"
+    assert model.transcribe_kwargs["initial_prompt"] == _HINDI_SCRIPT_ANCHOR
+    assert segments[0][2] == "\u0928\u092e\u0938\u094d\u0924\u0947 \u0926\u094b\u0938\u094d\u0924"
+
+
+@pytest.mark.parametrize(
+    "mixed_text",
+    [
+        "आज we are testing the live transcription application और इसका dashboard.",
+        "Good morning, we are testing the application आज इसका dashboard देखेंगे.",
+        "आज we are testing the application, फिर Hindi में आगे बढ़ेंगे, and we will finish now.",
+    ],
+    ids=["hindi-start", "hindi-at-end", "multiple-switches"],
+)
+def test_mixed_hindi_english_transcription_stays_mixed(mixed_text: str) -> None:
+    """Logic test: preserves script and classifies model output; it does not test speech accuracy."""
+    class MixedEngine:
+        def transcribe_window(self, **kwargs):
+            return [(0.0, 2.0, mixed_text)], "hi", 0.88
+
+    session = StreamingTranscriptionSession(language_hint="auto", engine=MixedEngine())  # type: ignore[arg-type]
+    session._pcm = np.ones(int(3.0 * 16000), dtype=np.float32) * 0.05
+
+    update = session.process_window(force=True, is_final=True)
+
+    assert update is not None
+    assert update.full_text == mixed_text
+    assert update.language == "hi-en"
+
+
+def test_hinglish_overlap_dedup_keeps_both_scripts_without_duplicate_words() -> None:
+    from app.services.speech_service import _deduplicate_overlap_prefix
+
+    confirmed = "आज we are testing the live transcription"
+    repeated_window = "live transcription application और इसका dashboard."
+
+    assert _deduplicate_overlap_prefix(confirmed, repeated_window) == "application और इसका dashboard."
 
 
 def test_long_recording_decode_skip_and_bounded_window_commit(
@@ -944,23 +1889,23 @@ def test_websocket_skips_redundant_decode_while_inferring_and_finalizes_tail(
     monkeypatch.setattr(ws_module.speech_engine, "transcribe_window", controlled_transcribe)
 
     webm_bytes = _build_webm_opus_bytes(duration_sec=4.6, silent=False)
-    half = len(webm_bytes) // 2
-    tail_step = (len(webm_bytes) - half) // 3
+    first_chunk_end = (len(webm_bytes) * 7) // 10
+    tail_step = (len(webm_bytes) - first_chunk_end) // 3
 
     with client.websocket_connect("/api/ws/transcribe") as ws:
         ws.send_json({"type": "auth", "token": token})
         assert ws.receive_json()["type"] == "ready"
 
-        # First ~2.3s triggers intermediate streaming pass
-        ws.send_bytes(webm_bytes[:half])
+        # First ~3.2s triggers the 3-second Auto-Detect streaming pass
+        ws.send_bytes(webm_bytes[:first_chunk_end])
         assert infer_started.wait(timeout=3.0)
         decodes_during_busy_start = decode_calls["count"]
 
         # Send 3 trailing chunks + ping while Whisper inference is busy;
         # redundant PyAV decodes must be skipped until inference completes.
-        ws.send_bytes(webm_bytes[half : half + tail_step])
-        ws.send_bytes(webm_bytes[half + tail_step : half + 2 * tail_step])
-        ws.send_bytes(webm_bytes[half + 2 * tail_step :])
+        ws.send_bytes(webm_bytes[first_chunk_end : first_chunk_end + tail_step])
+        ws.send_bytes(webm_bytes[first_chunk_end + tail_step : first_chunk_end + 2 * tail_step])
+        ws.send_bytes(webm_bytes[first_chunk_end + 2 * tail_step :])
         ws.send_json({"type": "ping"})
 
         seen_pong = False
@@ -1396,6 +2341,7 @@ def test_hindi_continuity_and_single_span_hinglish_switch() -> None:
     class SingleSpanHinglishEngine:
         def __init__(self) -> None:
             self.calls = 0
+            self.window_options: list[dict] = []
 
         def transcribe_window(
             self,
@@ -1407,6 +2353,12 @@ def test_hindi_continuity_and_single_span_hinglish_switch() -> None:
             session_prior_lang=None,
         ):
             self.calls += 1
+            self.window_options.append(
+                {
+                    "language_hint": language_hint,
+                    "session_prior_lang": session_prior_lang,
+                }
+            )
             if self.calls == 1:
                 return [(0.0, 2.2, "Please check the deployment logs")], "en", 0.95
             if self.calls == 2:
@@ -1415,7 +2367,7 @@ def test_hindi_continuity_and_single_span_hinglish_switch() -> None:
             return [(0.0, 3.8, "क्योंकी अभी दिक्कत है")], "hi", 0.91
 
     sess = StreamingTranscriptionSession(language_hint="auto", engine=SingleSpanHinglishEngine())  # type: ignore[arg-type]
-    sess._pcm = np.ones(int(2.6 * 16000), dtype=np.float32) * 0.05
+    sess._pcm = np.ones(int(3.2 * 16000), dtype=np.float32) * 0.05
     u1 = sess.process_window(force=True, is_final=False)
     assert u1 is not None and u1.interim_text == "Please check the deployment logs"
 
@@ -1424,4 +2376,8 @@ def test_hindi_continuity_and_single_span_hinglish_switch() -> None:
     assert u_fin is not None
     assert u_fin.full_text == "Please check the deployment logs क्योंकी अभी दिक्कत है"
     assert u_fin.language == "hi-en"
+    assert sess.engine.window_options[2] == {
+        "language_hint": "auto",
+        "session_prior_lang": None,
+    }
 
