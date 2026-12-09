@@ -493,7 +493,10 @@ async def websocket_transcribe(
                 if session.is_paused:
                     continue
 
-                if session.current_stream_duration_sec <= 0.0 or not session.is_inferring():
+                if (
+                    not session.is_inferring()
+                    and session.should_decode_accumulated_audio()
+                ):
                     try:
                         await loop.run_in_executor(
                             speech_engine.get_executor(),

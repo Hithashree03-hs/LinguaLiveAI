@@ -2,6 +2,7 @@ import inspect
 import logging
 import re
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ PRIMARY_LANGUAGES = frozenset({"hi", "en"})
 PRIMARY_MIN_CONFIDENCE = 0.36
 PRIMARY_RECOVER_MIN_CONFIDENCE = 0.20
 HINDI_ANCHOR_MIN_CONFIDENCE = 0.65
+HINDI_WORD_MIN_CONFIDENCE = 0.80
 SESSION_PRIOR_MIN_CONFIDENCE = 0.50
 AUTO_FIRST_WINDOW_MIN_AUDIO_SEC = 3.0
 AUTO_MIN_DETECT_SPEECH_SEC = 2.0
@@ -139,7 +141,7 @@ def _hindi_probability_cluster(
 
 
 def _has_hindi_english_probability_support(en_prob: float, hi_cluster_prob: float) -> bool:
-    """Identify a mixed candidate without turning either language into a hard decoder choice."""
+    """Identify probability mass split across English and the Hindi cluster."""
     return en_prob >= 0.12 and hi_cluster_prob >= 0.12 and en_prob + hi_cluster_prob >= 0.44
 
 
@@ -182,7 +184,14 @@ def _merge_mixed_hypothesis_words(
         primary_probability = sum(
             float(probability) for probability in primary_probabilities if probability is not None
         ) / len(primary_probabilities)
-        if hindi_probability >= primary_probability:
+        # Word probabilities from separate language-constrained decodes are
+        # not calibrated against one another. A strong Devanagari candidate
+        # should recover an English transliteration even when the English
+        # decoder is overconfident; weaker script guesses remain untouched.
+        if (
+            hindi_probability >= primary_probability
+            or hindi_probability >= HINDI_WORD_MIN_CONFIDENCE
+        ):
             removed_primary.update(overlaps)
             replacements.append(hindi_word)
 
@@ -530,9 +539,17 @@ class SpeechEngine:
                     (raw_lang or "").strip().lower(),
                     prob_map,
                 )
-                is_mixed_window = (
-                    (raw_lang or "").strip().lower() in PRIMARY_LANGUAGES
-                    and _has_hindi_english_probability_support(en_prob, hi_cluster_prob)
+                raw_lang_normalized = (raw_lang or "").strip().lower()
+                has_bilingual_support = _has_hindi_english_probability_support(
+                    en_prob,
+                    hi_cluster_prob,
+                )
+                # Primary top-labels can use the established low split-mass
+                # threshold. For related/unsupported top labels (e.g. Urdu),
+                # require stronger English evidence so ambiguous Hindi audio
+                # still takes the final language-neutral recovery path.
+                is_mixed_window = has_bilingual_support and (
+                    raw_lang_normalized in PRIMARY_LANGUAGES or en_prob >= 0.28
                 )
                 resolved_lang, resolved_prob, resolved_confident = resolve_auto_language(
                     top_lang=raw_lang,
@@ -814,7 +831,9 @@ class StreamingTranscriptionSession:
         self._pcm = np.empty(0, dtype=np.float32)
         self._decoded_raw_len: int = 0
         self._decoded_final: bool = False
+        self._last_decode_monotonic: float = 0.0
         self._inferring: bool = False
+        self._decode_lock = threading.Lock()
         self._data_lock = threading.RLock()
 
         try:
@@ -850,6 +869,30 @@ class StreamingTranscriptionSession:
         with self._data_lock:
             return len(self._raw_stream) > self._decoded_raw_len
 
+    def should_decode_accumulated_audio(self) -> bool:
+        """Throttle growing-container reparses while keeping all bytes for final decode."""
+        with self._data_lock:
+            if not self._raw_stream or len(self._raw_stream) <= self._decoded_raw_len:
+                return False
+            pending_bytes = len(self._raw_stream) - self._decoded_raw_len
+            if self._decoded_raw_len and pending_bytes >= self._decoded_raw_len / 2:
+                return True
+            if self.last_transcribed_audio_sec == 0.0:
+                startup_min_audio = settings.STREAM_MIN_AUDIO_SEC
+                if self.language_hint == "auto":
+                    startup_min_audio = max(
+                        startup_min_audio,
+                        AUTO_FIRST_WINDOW_MIN_AUDIO_SEC,
+                    )
+                if self._pcm.size / float(TARGET_SAMPLE_RATE) < startup_min_audio:
+                    return True
+            if self._last_decode_monotonic <= 0.0:
+                return True
+            return (
+                time.monotonic() - self._last_decode_monotonic
+                >= settings.STREAM_INFERENCE_INTERVAL_SEC
+            )
+
     @property
     def current_stream_duration_sec(self) -> float:
         with self._data_lock:
@@ -870,11 +913,13 @@ class StreamingTranscriptionSession:
         elif self.interim_text:
             self.confirmed_text = _append_text_segment(self.confirmed_text, self.interim_text)
         self.interim_text = ""
-        with self._data_lock:
-            self._raw_stream.clear()
-            self._pcm = np.empty(0, dtype=np.float32)
-            self._decoded_raw_len = 0
-            self._decoded_final = False
+        with self._decode_lock:
+            with self._data_lock:
+                self._raw_stream.clear()
+                self._pcm = np.empty(0, dtype=np.float32)
+                self._decoded_raw_len = 0
+                self._decoded_final = False
+                self._last_decode_monotonic = 0.0
         self.window_start_sec = 0.0
         self.last_transcribed_audio_sec = 0.0
         self.prev_hypothesis_segments = []
@@ -895,24 +940,26 @@ class StreamingTranscriptionSession:
 
     def decode_accumulated_audio(self, is_final: bool = False) -> float:
         """Decode accumulated container bytes into 16kHz mono float32 PCM (skipping if unchanged)."""
-        with self._data_lock:
-            if not self._raw_stream:
-                return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
-            raw_len = len(self._raw_stream)
-            if raw_len == self._decoded_raw_len and (not is_final or self._decoded_final):
-                return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
-            raw_snapshot = bytes(self._raw_stream)
+        with self._decode_lock:
+            with self._data_lock:
+                if not self._raw_stream:
+                    return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
+                raw_len = len(self._raw_stream)
+                if raw_len == self._decoded_raw_len and (not is_final or self._decoded_final):
+                    return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
+                raw_snapshot = bytes(self._raw_stream)
 
-        decoded_pcm = decode_audio_bytes_to_pcm16k(raw_snapshot, is_final=is_final)
-        del raw_snapshot
-        with self._data_lock:
-            if decoded_pcm.size >= self._pcm.size:
-                self._pcm = decoded_pcm
-            if decoded_pcm.size > 0 or is_final:
-                self._decoded_raw_len = raw_len
-            if is_final:
-                self._decoded_final = True
-            return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
+            decoded_pcm = decode_audio_bytes_to_pcm16k(raw_snapshot, is_final=is_final)
+            del raw_snapshot
+            with self._data_lock:
+                if decoded_pcm.size >= self._pcm.size:
+                    self._pcm = decoded_pcm
+                if decoded_pcm.size > 0 or is_final:
+                    self._decoded_raw_len = raw_len
+                self._last_decode_monotonic = time.monotonic()
+                if is_final:
+                    self._decoded_final = True
+                return float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
 
     def should_run_inference(self) -> bool:
         """Return True when enough new audio has arrived to justify a Whisper pass."""

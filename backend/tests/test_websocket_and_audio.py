@@ -822,6 +822,11 @@ def test_english_audio_with_weak_hindi_probability_does_not_force_hindi(
             "multiple Hindi-English switches",
             id="multiple-switches",
         ),
+        pytest.param(
+            ("ur", 0.45, [("ur", 0.45), ("hi", 0.15), ("en", 0.29)]),
+            "Urdu top guess with mixed Hindi-English support",
+            id="mixed-support-under-related-top-label",
+        ),
     ],
 )
 def test_auto_hinglish_windows_use_separate_language_candidates(
@@ -1080,6 +1085,69 @@ def test_auto_mixed_decode_fuses_script_candidates_by_word_timestamps(
     assert all(call["task"] == "transcribe" for call in model.calls)
     assert all(call["condition_on_previous_text"] is False for call in model.calls)
     assert all(call["word_timestamps"] is True for call in model.calls)
+
+
+def test_mixed_script_merge_recovers_confident_hindi_transliteration_only() -> None:
+    """Logic test: candidate script confidence can recover Hindi without overwriting English terms."""
+    from app.services.speech_service import _merge_mixed_hypothesis_words
+
+    selected, changed = _merge_mixed_hypothesis_words(
+        [
+            (0.0, 0.35, "aaj", 0.96),
+            (0.5, 1.0, "dashboard", 0.97),
+        ],
+        [
+            (0.0, 0.35, "\u0906\u091c", 0.82),
+            (0.5, 1.0, "\u0921\u0948\u0936\u092c\u094b\u0930\u094d\u0921", 0.74),
+        ],
+    )
+
+    assert changed is True
+    assert [word[2] for word in selected] == ["\u0906\u091c", "dashboard"]
+
+
+def test_stream_audio_decode_is_throttled_and_final_decode_flushes_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logic test: growing WebM prefixes are not reparsed per chunk and finalization flushes pending bytes."""
+    import time
+
+    from app.services import speech_service
+    from app.core.config import settings
+
+    decode_calls: list[tuple[bytes, bool]] = []
+
+    def fake_decode(raw_bytes: bytes, is_final: bool = False) -> np.ndarray:
+        decode_calls.append((raw_bytes, is_final))
+        return np.full(160, 0.05, dtype=np.float32)
+
+    monkeypatch.setattr(speech_service, "decode_audio_bytes_to_pcm16k", fake_decode)
+    session = StreamingTranscriptionSession(language_hint="auto")
+    session.last_transcribed_audio_sec = 3.0
+
+    first_chunk = b"x" * 1000
+    second_chunk = b"y" * 100
+    final_tail = b"z" * 10
+    session.append_audio_chunk(first_chunk)
+    assert session.should_decode_accumulated_audio() is True
+    session.decode_accumulated_audio(is_final=False)
+    assert len(decode_calls) == 1
+
+    session.append_audio_chunk(second_chunk)
+    assert session.should_decode_accumulated_audio() is False
+
+    session._last_decode_monotonic = (
+        time.monotonic() - settings.STREAM_INFERENCE_INTERVAL_SEC - 0.01
+    )
+    assert session.should_decode_accumulated_audio() is True
+    session.decode_accumulated_audio(is_final=False)
+    assert len(decode_calls) == 2
+
+    session.append_audio_chunk(final_tail)
+    assert session.should_decode_accumulated_audio() is False
+    session.decode_accumulated_audio(is_final=True)
+    assert len(decode_calls) == 3
+    assert decode_calls[-1] == (first_chunk + second_chunk + final_tail, True)
 
 
 def test_final_mixed_audio_tail_keeps_hindi_script_without_duplicate_words(
@@ -1871,6 +1939,7 @@ def test_websocket_skips_redundant_decode_while_inferring_and_finalizes_tail(
 
     infer_started = threading.Event()
     allow_infer_finish = threading.Event()
+    inference_calls: list[bool] = []
 
     def controlled_transcribe(
         audio_pcm,
@@ -1880,6 +1949,7 @@ def test_websocket_skips_redundant_decode_while_inferring_and_finalizes_tail(
         allow_vad_fallback: bool = False,
         session_prior_lang: str | None = None,
     ):
+        inference_calls.append(allow_vad_fallback)
         if not allow_vad_fallback:
             infer_started.set()
             assert allow_infer_finish.wait(timeout=5.0)
@@ -1931,6 +2001,8 @@ def test_websocket_skips_redundant_decode_while_inferring_and_finalizes_tail(
         assert final_msg["is_final"] is True
         assert final_msg["duration"] >= 4.0
         assert "trailing words" in final_msg["transcript"]
+        assert inference_calls == [False, True]
+        assert decodes_during_busy_start + 1 <= decode_calls["count"] <= decodes_during_busy_start + 2
 
 
 def test_build_final_fallback_payload_merges_and_deduplicates_safely() -> None:
