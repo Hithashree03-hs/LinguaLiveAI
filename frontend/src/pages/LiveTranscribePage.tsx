@@ -25,6 +25,7 @@ import { useToast } from '../context/ToastContext'
 import type { LiveTranscriptMessage } from '../types'
 import { countWords, formatDuration } from '../utils/format'
 import { resolveFinalMessageOutcome } from '../utils/finalMessage'
+import { shouldRefreshFinalizationWatchdog } from '../utils/finalizationWatchdog'
 
 type RecordingStatus =
   | 'idle'
@@ -118,6 +119,7 @@ export function LiveTranscribePage() {
   const heartbeatIntervalRef = useRef<number | null>(null)
   const reconnectTimerRef = useRef<number | null>(null)
   const finalizeFallbackRef = useRef<number | null>(null)
+  const finalizationTimeoutHandlerRef = useRef<(() => void) | null>(null)
   const manualStopRef = useRef(false)
   const transcriptEndRef = useRef<HTMLDivElement | null>(null)
 
@@ -163,6 +165,21 @@ export function LiveTranscribePage() {
       window.clearTimeout(finalizeFallbackRef.current)
       finalizeFallbackRef.current = null
     }
+    finalizationTimeoutHandlerRef.current = null
+  }, [])
+
+  const refreshFinalizationWatchdog = useCallback(() => {
+    if (finalizeFallbackRef.current !== null) {
+      window.clearTimeout(finalizeFallbackRef.current)
+      finalizeFallbackRef.current = null
+    }
+    const onTimeout = finalizationTimeoutHandlerRef.current
+    if (!onTimeout) return
+    finalizeFallbackRef.current = window.setTimeout(() => {
+      finalizeFallbackRef.current = null
+      finalizationTimeoutHandlerRef.current = null
+      onTimeout()
+    }, FINALIZATION_TIMEOUT_MS)
   }, [])
 
   const stopMediaHardware = useCallback(() => {
@@ -427,6 +444,7 @@ export function LiveTranscribePage() {
             window.clearTimeout(finalizeFallbackRef.current)
             finalizeFallbackRef.current = null
           }
+          finalizationTimeoutHandlerRef.current = null
           setServerProcessing(false)
           const outcome = resolveFinalMessageOutcome(
             msg,
@@ -451,6 +469,12 @@ export function LiveTranscribePage() {
         } else if (msg.type === 'error') {
           setServerProcessing(false)
           setErrorMessage(msg.message || 'Speech recognition encountered an error.')
+        } else if (
+          shouldRefreshFinalizationWatchdog(msg.type, finalizeFallbackRef.current !== null)
+        ) {
+          // The server answers heartbeats while Faster-Whisper is still working.
+          // Keep the inactivity watchdog from closing a healthy, slow finalization.
+          refreshFinalizationWatchdog()
         }
       }
 
@@ -471,6 +495,7 @@ export function LiveTranscribePage() {
             window.clearTimeout(finalizeFallbackRef.current)
             finalizeFallbackRef.current = null
           }
+          finalizationTimeoutHandlerRef.current = null
           setServerProcessing(false)
           const mergedText = [confirmedTextRef.current.trim(), interimTextRef.current.trim()]
             .filter(Boolean)
@@ -663,8 +688,7 @@ export function LiveTranscribePage() {
       const ws = wsRef.current
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'stop' }))
-        finalizeFallbackRef.current = window.setTimeout(() => {
-          finalizeFallbackRef.current = null
+        finalizationTimeoutHandlerRef.current = () => {
           setServerProcessing(false)
           const mergedText = [confirmedTextRef.current.trim(), interimTextRef.current.trim()]
             .filter(Boolean)
@@ -685,7 +709,8 @@ export function LiveTranscribePage() {
           }
           showToast('Transcription finalization timed out.', 'error')
           closeWebSocket()
-        }, FINALIZATION_TIMEOUT_MS)
+        }
+        refreshFinalizationWatchdog()
       } else {
         setServerProcessing(false)
         const mergedText = [confirmedTextRef.current.trim(), interimTextRef.current.trim()]

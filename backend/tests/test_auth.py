@@ -1,7 +1,8 @@
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.security import hash_password
 from app.models.user import User
 
 
@@ -82,6 +83,44 @@ def test_login_invalid_credentials_and_missing_auth(client: TestClient) -> None:
         headers={"Authorization": "Bearer not.a.real.jwt"},
     )
     assert bad_token.status_code == 401
+
+
+def test_login_matches_legacy_mixed_case_email_and_prevents_duplicate(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    # Older/imported rows can retain mixed-case addresses even though request
+    # schemas now normalize incoming email addresses to lowercase.
+    legacy_user = User(
+        name="Eve Example",
+        email="Eve311004@Gmail.com",
+        password_hash=hash_password("StrongPass99"),
+    )
+    db_session.add(legacy_user)
+    db_session.commit()
+
+    login_res = client.post(
+        "/api/auth/login",
+        json={"email": "eve311004@gmail.com", "password": "StrongPass99"},
+    )
+    assert login_res.status_code == 200
+    assert login_res.json()["user"]["id"] == str(legacy_user.id)
+    assert db_session.get(User, legacy_user.id).email == "Eve311004@Gmail.com"
+
+    duplicate_res = client.post(
+        "/api/auth/register",
+        json={
+            "name": "Another Eve",
+            "email": "eve311004@gmail.com",
+            "password": "StrongPass99",
+        },
+    )
+    assert duplicate_res.status_code == 409
+    assert len(
+        db_session.scalars(
+            select(User).where(func.lower(func.trim(User.email)) == "eve311004@gmail.com")
+        ).all()
+    ) == 1
 
 
 def test_register_validation_errors(client: TestClient) -> None:

@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.security import create_access_token, hash_password, verify_password
@@ -22,7 +22,9 @@ class InvalidCredentialsError(Exception):
 
 def register_user(db: Session, payload: UserRegisterRequest) -> TokenResponse:
     """Create a new user with hashed password and return an access token."""
-    existing = db.scalar(select(User).where(User.email == payload.email))
+    existing = db.scalar(
+        select(User).where(func.lower(func.trim(User.email)) == payload.email)
+    )
     if existing is not None:
         raise EmailAlreadyRegisteredError("An account with this email already exists.")
 
@@ -41,7 +43,9 @@ def register_user(db: Session, payload: UserRegisterRequest) -> TokenResponse:
 
 def authenticate_user(db: Session, payload: UserLoginRequest) -> TokenResponse:
     """Authenticate an existing user and issue a fresh JWT access token."""
-    user = db.scalar(select(User).where(User.email == payload.email))
+    user = db.scalar(
+        select(User).where(func.lower(func.trim(User.email)) == payload.email)
+    )
     if user is None or not verify_password(payload.password, user.password_hash):
         raise InvalidCredentialsError("Invalid email or password.")
 
