@@ -552,3 +552,650 @@ def test_websocket_ping_pong_during_finalization_and_clean_close(
             ws.receive_json()
 
 
+def test_resolve_auto_language_handles_unsupported_noise_and_primary() -> None:
+    from app.services.speech_service import resolve_auto_language
+
+    # 1. Low-confidence unsupported top guess ('hu'/'zh') with strong 'en'/'hi' runner-up recovers primary language
+    lang, prob, confident = resolve_auto_language(
+        top_lang="hu",
+        top_prob=0.41,
+        all_language_probs=[("hu", 0.41), ("en", 0.36), ("hi", 0.05)],
+        audio_duration_sec=2.2,
+    )
+    assert lang == "en"
+    assert prob == pytest.approx(0.36)
+    assert confident is True
+
+    # 2. Spoken Hindi split between Urdu ('ur') and Hindi ('hi') resolves to Hindi ('hi')
+    lang, prob, confident = resolve_auto_language(
+        top_lang="ur",
+        top_prob=0.48,
+        all_language_probs=[("ur", 0.48), ("hi", 0.26), ("en", 0.08)],
+        audio_duration_sec=2.5,
+    )
+    assert lang == "hi"
+    assert prob == pytest.approx(0.26)
+    assert confident is True
+
+    # 3. Noisy/indeterminate audio does NOT label noise as English ('en') or 'nn'
+    lang, _, confident = resolve_auto_language(
+        top_lang="nn",
+        top_prob=0.62,
+        all_language_probs=[("nn", 0.62), ("en", 0.14), ("cy", 0.04)],
+        audio_duration_sec=4.0,
+    )
+    assert lang == "unknown"
+    assert confident is False
+
+    lang_sil, _, confident_sil = resolve_auto_language(
+        top_lang="en",
+        top_prob=0.33,
+        all_language_probs=[("en", 0.33), ("nn", 0.18)],
+        audio_duration_sec=1.9,
+    )
+    assert lang_sil == "unknown"
+    assert confident_sil is False
+
+    # 4. Genuinely high-confidence other language is preserved on adequate duration
+    lang_es, prob_es, confident_es = resolve_auto_language(
+        top_lang="es",
+        top_prob=0.89,
+        all_language_probs=[("es", 0.89), ("en", 0.03)],
+        audio_duration_sec=3.2,
+    )
+    assert lang_es == "es"
+    assert prob_es == pytest.approx(0.89)
+    assert confident_es is True
+
+
+def test_transcribe_window_auto_detect_and_explicit_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine
+
+    class NativeFakeModel:
+        def __init__(self, detect_result) -> None:
+            self.detect_calls: list[dict] = []
+            self.transcribe_calls: list[dict] = []
+            self.detect_result = detect_result
+
+        def detect_language(self, audio=None, vad_filter=False):
+            self.detect_calls.append({"len": len(audio), "vad_filter": vad_filter})
+            return self.detect_result
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.transcribe_calls.append(kwargs)
+            seg = SimpleNamespace(start=0.0, end=2.0, text=" Testing English recovery")
+            return [seg], SimpleNamespace(
+                language=kwargs.get("language") or "en",
+                language_probability=0.85,
+                duration_after_vad=2.0,
+            )
+
+    audible_pcm = (0.05 * np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 2.5, 40000))).astype(np.float32)
+
+    # Mock Silero VAD returning one active speech chunk so native detect_language branch exercises deterministically
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], [{"start": 0, "end": len(audio)}]),
+    )
+
+    # 1. Auto-detect overrides ambiguous 'hu' with 'en' BEFORE transcribe decoding
+    auto_engine = SpeechEngine()
+    auto_model = NativeFakeModel(("hu", 0.40, [("hu", 0.40), ("en", 0.35), ("hi", 0.05)]))
+    auto_engine._model = auto_model  # type: ignore[assignment]
+    segs, lang, prob = auto_engine.transcribe_window(audible_pcm, language_hint="auto")
+    assert len(auto_model.detect_calls) == 1
+    assert auto_model.transcribe_calls[0]["language"] == "en"
+    assert lang == "en"
+    assert segs == [(0.0, 2.0, "Testing English recovery")]
+
+    # 2. Auto-detect recovers Hindi when unsupported top guess obscures Hindi
+    hi_auto_model = NativeFakeModel(("zh", 0.42, [("zh", 0.42), ("hi", 0.31), ("en", 0.06)]))
+    auto_engine._model = hi_auto_model  # type: ignore[assignment]
+    _, lang_hi_rec, _ = auto_engine.transcribe_window(audible_pcm, language_hint="auto")
+    assert hi_auto_model.transcribe_calls[0]["language"] == "hi"
+    assert lang_hi_rec == "hi"
+
+    # 3. Rejected unsupported / noisy prediction NEVER decodes with raw_lang ('hu'/'nn') on intermediate OR final
+    noisy_model = NativeFakeModel(("nn", 0.62, [("nn", 0.62), ("en", 0.14), ("cy", 0.04)]))
+    auto_engine._model = noisy_model  # type: ignore[assignment]
+    segs_n_mid, lang_n_mid, _ = auto_engine.transcribe_window(
+        audible_pcm,
+        language_hint="auto",
+        allow_vad_fallback=False,
+    )
+    assert segs_n_mid == []
+    assert lang_n_mid == "unknown"
+    assert len(noisy_model.transcribe_calls) == 0
+
+    segs_n_fin, lang_n_fin, _ = auto_engine.transcribe_window(
+        audible_pcm,
+        language_hint="auto",
+        allow_vad_fallback=True,
+    )
+    assert segs_n_fin == []
+    assert lang_n_fin == "unknown"
+    assert len(noisy_model.transcribe_calls) == 0  # Does NOT force noisy audio to English!
+
+    # 4. Weak final clip with plausible English recovery recovers cleanly without decoding with 'hu'
+    weak_en_model = NativeFakeModel(("hu", 0.39, [("hu", 0.39), ("en", 0.27), ("hi", 0.04)]))
+    auto_engine._model = weak_en_model  # type: ignore[assignment]
+    segs_w, lang_w, _ = auto_engine.transcribe_window(
+        audible_pcm,
+        language_hint="auto",
+        allow_vad_fallback=True,
+    )
+    assert weak_en_model.transcribe_calls[0]["language"] == "en"
+    assert segs_w == [(0.0, 2.0, "Testing English recovery")]
+    assert lang_w == "en"
+
+    # 5. Explicit 'hi' skips detect_language completely
+    explicit_engine = SpeechEngine()
+    explicit_model = NativeFakeModel(("hu", 0.99, [("hu", 0.99)]))
+    explicit_engine._model = explicit_model  # type: ignore[assignment]
+    segs_hi, lang_hi, _ = explicit_engine.transcribe_window(audible_pcm, language_hint="hi")
+    assert len(explicit_model.detect_calls) == 0
+    assert explicit_model.transcribe_calls[0]["language"] == "hi"
+    assert lang_hi == "hi"
+
+    # 6. VAD-empty intermediate window returns immediately without calling detect_language or transcribe
+    monkeypatch.setattr(speech_service, "get_speech_timestamps", lambda audio, opts: [])
+    empty_vad_model = NativeFakeModel(("en", 0.33, [("en", 0.33)]))
+    auto_engine._model = empty_vad_model  # type: ignore[assignment]
+    segs_empty, lang_empty, _ = auto_engine.transcribe_window(
+        audible_pcm,
+        language_hint="auto",
+        allow_vad_fallback=False,
+    )
+    assert segs_empty == []
+    assert lang_empty == "unknown"
+    assert len(empty_vad_model.detect_calls) == 0
+    assert len(empty_vad_model.transcribe_calls) == 0
+
+
+def test_long_recording_decode_skip_and_bounded_window_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import speech_service
+
+    decode_calls = {"count": 0}
+    real_decoder = speech_service.decode_audio_bytes_to_pcm16k
+
+    def counting_decoder(raw_bytes: bytes, is_final: bool = False):
+        decode_calls["count"] += 1
+        return real_decoder(raw_bytes, is_final=is_final)
+
+    monkeypatch.setattr(speech_service, "decode_audio_bytes_to_pcm16k", counting_decoder)
+
+    webm = _build_webm_opus_bytes(duration_sec=1.5, silent=False)
+
+    class LongMonologueEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe_window(
+            self,
+            audio_pcm,
+            language_hint=None,
+            initial_prompt=None,
+            beam_size=1,
+            allow_vad_fallback: bool = False,
+            session_prior_lang: str | None = None,
+        ):
+            self.calls += 1
+            dur = len(audio_pcm) / 16000.0
+            if not allow_vad_fallback:
+                if self.calls == 1:
+                    # 12s anchor pass
+                    return ([(0.0, 11.8, "One two three four five six.")], "en", 0.91)
+                if self.calls == 2:
+                    # 24s continuous single-segment window (verified against 12s anchor)
+                    return (
+                        [(0.0, 23.5, "One two three four five six. Seven eight nine ten.")],
+                        "en",
+                        0.92,
+                    )
+                # Pass 3 starts from retained overlap (window_start_sec = 9.0s -> re-hears 'five six.')
+                return (
+                    [(0.0, 18.0, "five six. Seven eight nine ten eleven twelve.")],
+                    "en",
+                    0.92,
+                )
+            # Final tail pass from window_start_sec=9.0s preserves trailing words without duplication
+            return (
+                [(0.0, dur, "five six. Seven eight nine ten eleven twelve thirteen fourteen.")],
+                "en",
+                0.94,
+            )
+
+    session = StreamingTranscriptionSession(engine=LongMonologueEngine())  # type: ignore[arg-type]
+    session.append_audio_chunk(webm)
+    session.decode_accumulated_audio(is_final=False)
+    assert decode_calls["count"] == 1
+
+    # Duplicate non-final decode with unchanged bytes must be O(1) skipped
+    session.decode_accumulated_audio(is_final=False)
+    assert decode_calls["count"] == 1
+
+    # Pass 1 (12s) records verified anchor without advancing window blindly
+    session._pcm = np.ones(int(12.0 * 16000), dtype=np.float32) * 0.05
+    u1 = session.process_window(force=True, is_final=False)
+    assert u1 is not None
+    assert session.window_start_sec == 0.0
+
+    # Pass 2 (24s > 22s) commits stabilized anchor prefix and retains 3.0s audio overlap (12.0 - 3.0 = 9.0s)
+    session._pcm = np.ones(int(24.0 * 16000), dtype=np.float32) * 0.05
+    mid_state = session.process_window(force=True, is_final=False)
+    assert mid_state is not None
+    assert session.window_start_sec == pytest.approx(9.0)
+    assert mid_state.confirmed_text == "One two three four five"
+    assert mid_state.interim_text == "six. Seven eight nine ten."
+
+    # Pass 3 (28s) re-hears overlap starting with 'five six.' -> deduplicates 'five' cleanly
+    session._pcm = np.ones(int(28.0 * 16000), dtype=np.float32) * 0.05
+    u3 = session.process_window(force=True, is_final=False)
+    assert u3 is not None
+    assert u3.interim_text == "six. Seven eight nine ten eleven twelve."
+
+    # Adaptive interval increases past 45s so long recordings do not over-trigger inference
+    session.last_transcribed_audio_sec = 46.0
+    session._pcm = np.ones(int(48.0 * 16000), dtype=np.float32) * 0.05
+    assert session.should_run_inference() is False
+
+    # Final pass preserves all trailing words with zero duplicated boundary tokens
+    session.append_audio_chunk(b"\x00")
+    final_state = session.process_window(force=True, is_final=True)
+    assert final_state is not None
+    assert final_state.is_final is True
+    assert final_state.full_text == (
+        "One two three four five six. Seven eight nine ten eleven twelve thirteen fourteen."
+    )
+
+
+def test_word_timestamp_monologue_split_and_hindi_overlap_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine, _deduplicate_overlap_prefix
+
+    # Verify Devanagari matras are preserved cleanly during overlap deduplication
+    assert (
+        _deduplicate_overlap_prefix(
+            "आज हम लाइव टेस्ट",
+            "लाइव टेस्ट कर रहे हैं।",
+        )
+        == "कर रहे हैं।"
+    )
+
+    class WordTimestampModel:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs.get("word_timestamps"):
+                words = [
+                    SimpleNamespace(start=1.0, end=2.0, word=" Alpha"),
+                    SimpleNamespace(start=2.1, end=3.5, word=" beta"),
+                    SimpleNamespace(start=3.6, end=5.0, word=" gamma."),
+                    SimpleNamespace(start=17.5, end=18.5, word=" Delta"),
+                    SimpleNamespace(start=18.6, end=19.8, word=" epsilon"),
+                    SimpleNamespace(start=21.2, end=22.0, word=" zeta"),
+                    SimpleNamespace(start=22.1, end=23.2, word=" eta"),
+                ]
+                seg = SimpleNamespace(
+                    start=1.0,
+                    end=23.2,
+                    text=" Alpha beta gamma. Delta epsilon zeta eta",
+                    words=words,
+                )
+                return [seg], SimpleNamespace(
+                    language="en",
+                    language_probability=0.95,
+                    duration_after_vad=22.2,
+                )
+            # Final window starts from word_end (19.8) - 0.6 = 19.2s, re-hearing 'epsilon'
+            seg = SimpleNamespace(start=0.1, end=5.5, text="epsilon zeta eta theta final.", words=None)
+            return [seg], SimpleNamespace(
+                language="en",
+                language_probability=0.96,
+                duration_after_vad=5.4,
+            )
+
+    engine = SpeechEngine()
+    wt_model = WordTimestampModel()
+    engine._model = wt_model  # type: ignore[assignment]
+    session = StreamingTranscriptionSession(language_hint="en", engine=engine)
+
+    # First pass at 24s uses word_timestamps=True and stops safely at word_end <= 21.0 (word 'epsilon' end=19.8)
+    session._pcm = np.ones(int(24.0 * 16000), dtype=np.float32) * 0.05
+    u_mid = session.process_window(force=True, is_final=False)
+    assert u_mid is not None
+    assert wt_model.calls[0]["word_timestamps"] is True
+    assert session.window_start_sec == pytest.approx(19.2)
+    assert u_mid.confirmed_text == "Alpha beta gamma. Delta epsilon"
+
+    # Final pass preserves trailing words without duplicating 'epsilon'
+    session._pcm = np.ones(int(26.0 * 16000), dtype=np.float32) * 0.05
+    u_fin = session.process_window(force=True, is_final=True)
+    assert u_fin is not None
+    assert u_fin.full_text == "Alpha beta gamma. Delta epsilon zeta eta theta final."
+
+    # Verify session NEVER advances window blindly without verified boundary or word timestamps
+    class UnanchoredEngine:
+        def transcribe_window(self, audio_pcm, language_hint=None, initial_prompt=None, beam_size=1, allow_vad_fallback=False):
+            return [(0.0, 23.5, "Unverified long single segment text here today")], "en", 0.9
+
+    safe_sess = StreamingTranscriptionSession(engine=UnanchoredEngine())  # type: ignore[arg-type]
+    safe_sess._pcm = np.ones(int(24.0 * 16000), dtype=np.float32) * 0.05
+    safe_state = safe_sess.process_window(force=True, is_final=False)
+    assert safe_state is not None
+    assert safe_sess.window_start_sec == 0.0
+    assert safe_state.confirmed_text == ""
+
+
+def test_websocket_skips_redundant_decode_while_inferring_and_finalizes_tail(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from app.api.routes import ws as ws_module
+    from app.services import speech_service
+
+    _, token_data = register_and_get_headers(client, email="wsopt@example.com")
+    token = token_data["access_token"]
+
+    decode_calls = {"count": 0}
+    real_decoder = speech_service.decode_audio_bytes_to_pcm16k
+
+    def counting_decoder(raw_bytes: bytes, is_final: bool = False):
+        decode_calls["count"] += 1
+        return real_decoder(raw_bytes, is_final=is_final)
+
+    monkeypatch.setattr(speech_service, "decode_audio_bytes_to_pcm16k", counting_decoder)
+
+    infer_started = threading.Event()
+    allow_infer_finish = threading.Event()
+
+    def controlled_transcribe(
+        audio_pcm,
+        language_hint=None,
+        initial_prompt=None,
+        beam_size=1,
+        allow_vad_fallback: bool = False,
+        session_prior_lang: str | None = None,
+    ):
+        if not allow_vad_fallback:
+            infer_started.set()
+            assert allow_infer_finish.wait(timeout=5.0)
+            return [(0.0, 1.5, "Initial part")], "en", 0.9
+        return [(0.1, 2.0, "Initial part trailing words")], "en", 0.94
+
+    monkeypatch.setattr(ws_module.speech_engine, "transcribe_window", controlled_transcribe)
+
+    webm_bytes = _build_webm_opus_bytes(duration_sec=4.6, silent=False)
+    half = len(webm_bytes) // 2
+    tail_step = (len(webm_bytes) - half) // 3
+
+    with client.websocket_connect("/api/ws/transcribe") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        assert ws.receive_json()["type"] == "ready"
+
+        # First ~2.3s triggers intermediate streaming pass
+        ws.send_bytes(webm_bytes[:half])
+        assert infer_started.wait(timeout=3.0)
+        decodes_during_busy_start = decode_calls["count"]
+
+        # Send 3 trailing chunks + ping while Whisper inference is busy;
+        # redundant PyAV decodes must be skipped until inference completes.
+        ws.send_bytes(webm_bytes[half : half + tail_step])
+        ws.send_bytes(webm_bytes[half + tail_step : half + 2 * tail_step])
+        ws.send_bytes(webm_bytes[half + 2 * tail_step :])
+        ws.send_json({"type": "ping"})
+
+        seen_pong = False
+        for _ in range(4):
+            msg = ws.receive_json()
+            if msg.get("type") == "pong":
+                seen_pong = True
+                break
+        assert seen_pong
+        assert decode_calls["count"] == decodes_during_busy_start
+
+        # Finish intermediate inference and stop; trailing chunks must all decode and finalize cleanly
+        allow_infer_finish.set()
+        ws.send_json({"type": "stop"})
+
+        final_msg = None
+        for _ in range(6):
+            msg = ws.receive_json()
+            if msg.get("type") == "final":
+                final_msg = msg
+                break
+        assert final_msg is not None
+        assert final_msg["is_final"] is True
+        assert final_msg["duration"] >= 4.0
+        assert "trailing words" in final_msg["transcript"]
+
+
+def test_build_final_fallback_payload_merges_and_deduplicates_safely() -> None:
+    from app.api.routes.ws import build_final_fallback_payload
+
+    # 1. Confirmed text plus distinct pending interim text (including mixed Devanagari script)
+    sess = StreamingTranscriptionSession(language_hint="auto")
+    sess.confirmed_text = "First confirmed clause."
+    sess.interim_text = "दूसरा अधूरा वाक्य"
+    sess.lang_counts["en"] = 1
+    payload = build_final_fallback_payload(
+        sess,
+        error_code="transcription_error",
+        error_message="Final pass crashed",
+    )
+    assert payload["type"] == "final"
+    assert payload["confirmed_text"] == "First confirmed clause. दूसरा अधूरा वाक्य"
+    assert payload["full_text"] == "First confirmed clause. दूसरा अधूरा वाक्य"
+    assert payload["transcript"] == "First confirmed clause. दूसरा अधूरा वाक्य"
+    assert payload["interim_text"] == ""
+    assert payload["language"] == "hi-en"
+    assert payload["has_speech"] is True
+    assert payload["is_final"] is False
+    assert payload["status"] == "error"
+    assert payload["code"] == "transcription_error"
+    assert payload["message"] == "Final pass crashed"
+    assert sess.finalized is False
+    assert sess.confirmed_text == "First confirmed clause."
+
+    # 2. Overlapping word at the confirmed/interim boundary is not duplicated
+    overlap_sess = StreamingTranscriptionSession(language_hint="en")
+    overlap_sess.confirmed_text = "One two three"
+    overlap_sess.interim_text = "three four five"
+    overlap_sess._overlap_retained = False
+    overlap_sess.lang_counts["en"] = 1
+    overlap_payload = build_final_fallback_payload(overlap_sess)
+    assert overlap_payload["transcript"] == "One two three four five"
+    assert overlap_payload["full_text"] == "One two three four five"
+    assert overlap_payload["is_final"] is False
+    assert overlap_payload["status"] == "error"
+
+    # Full duplicate interim phrase does not append duplicate words
+    exact_dup = StreamingTranscriptionSession(language_hint="en")
+    exact_dup.confirmed_text = "Hello world"
+    exact_dup.interim_text = "Hello world"
+    exact_dup_payload = build_final_fallback_payload(exact_dup)
+    assert exact_dup_payload["transcript"] == "Hello world"
+
+    # Specific false-positive & genuine-overlap boundary checks
+    fp_cases = [
+        ("I am ready", "I think so", "I am ready I think so"),
+        ("We are testing", "testing the application", "We are testing the application"),
+        ("Hello there", "there again", "Hello there again"),
+        ("Hello there,", "there again", "Hello there, there again"),
+        ('He said "Hello there."', "there again", 'He said "Hello there." there again'),
+        ("Option A", "a good choice", "Option A a good choice"),
+    ]
+    for conf, intr, expected in fp_cases:
+        s_case = StreamingTranscriptionSession(language_hint="en")
+        s_case.confirmed_text = conf
+        s_case.interim_text = intr
+        assert build_final_fallback_payload(s_case)["transcript"] == expected
+
+    # 3. Empty interim transcript preserves existing confirmed transcript or stays empty
+    confirmed_only = StreamingTranscriptionSession(language_hint="en")
+    confirmed_only.confirmed_text = "Only confirmed words."
+    confirmed_only.interim_text = ""
+    confirmed_only.lang_counts["en"] = 1
+    confirmed_only_payload = build_final_fallback_payload(confirmed_only)
+    assert confirmed_only_payload["transcript"] == "Only confirmed words."
+    assert confirmed_only_payload["has_speech"] is True
+    assert confirmed_only_payload["is_final"] is False
+    assert confirmed_only_payload["status"] == "error"
+
+    empty_sess = StreamingTranscriptionSession(language_hint="auto")
+    empty_sess.confirmed_text = ""
+    empty_sess.interim_text = "   "
+    empty_payload = build_final_fallback_payload(empty_sess)
+    assert empty_payload["transcript"] == ""
+    assert empty_payload["has_speech"] is False
+    assert empty_payload["is_final"] is False
+    assert empty_payload["status"] == "error"
+
+
+def test_websocket_finalization_exception_preserves_interim_without_duplication(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import ws as ws_module
+
+    _, token_data = register_and_get_headers(client, email="wsfinalerr@example.com")
+    token = token_data["access_token"]
+
+    pass_count = {"n": 0}
+
+    def failing_final_transcribe(
+        audio_pcm,
+        language_hint=None,
+        initial_prompt=None,
+        beam_size=1,
+        allow_vad_fallback: bool = False,
+        session_prior_lang: str | None = None,
+    ):
+        if allow_vad_fallback:
+            raise RuntimeError("Simulated Whisper finalization failure")
+        pass_count["n"] += 1
+        if pass_count["n"] == 1:
+            return [(0.0, 0.5, "Alpha beta"), (0.7, 2.0, "beta gamma")], "en", 0.90
+        return [(0.0, 0.5, "Alpha beta"), (0.7, 2.2, "beta gamma pending")], "en", 0.92
+
+    monkeypatch.setattr(ws_module.speech_engine, "transcribe_window", failing_final_transcribe)
+
+    webm_bytes = _build_webm_opus_bytes(duration_sec=6.0, silent=False)
+    split_point = len(webm_bytes) // 2
+
+    with client.websocket_connect("/api/ws/transcribe") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        assert ws.receive_json()["type"] == "ready"
+
+        # Pass 1 sets initial hypothesis
+        ws.send_bytes(webm_bytes[:split_point])
+        seen_pass1 = False
+        for _ in range(4):
+            msg = ws.receive_json()
+            if msg.get("type") == "transcript_update":
+                seen_pass1 = True
+                break
+        assert seen_pass1
+
+        # Pass 2 confirms 'Alpha beta' and keeps 'beta gamma pending' in interim_text
+        ws.send_bytes(webm_bytes[split_point:])
+        seen_pass2 = False
+        for _ in range(4):
+            msg = ws.receive_json()
+            if msg.get("type") == "transcript_update" and msg.get("confirmed_text") == "Alpha beta":
+                seen_pass2 = True
+                assert msg.get("interim_text") == "beta gamma pending"
+                break
+        assert seen_pass2
+
+        # Stop triggers finalization exception -> error + non-finalized fallback preserving deduplicated tail
+        ws.send_json({"type": "stop"})
+
+        seen_error = None
+        fallback_final = None
+        for _ in range(6):
+            msg = ws.receive_json()
+            if msg.get("type") == "error":
+                seen_error = msg
+            elif msg.get("type") == "final":
+                fallback_final = msg
+                break
+
+        assert seen_error is not None
+        assert seen_error["code"] == "transcription_error"
+        assert "Simulated Whisper finalization failure" in seen_error["message"]
+
+        assert fallback_final is not None
+        assert fallback_final["is_final"] is False
+        assert fallback_final["status"] == "error"
+        assert fallback_final["code"] == "transcription_error"
+        assert fallback_final["has_speech"] is True
+        assert fallback_final["interim_text"] == ""
+        assert fallback_final["transcript"] == "Alpha beta gamma pending"
+        assert fallback_final["full_text"] == "Alpha beta gamma pending"
+        assert fallback_final["confirmed_text"] == "Alpha beta gamma pending"
+
+    # Also verify AudioDecodeError during stop emits audio_decode_error + preserved fallback text
+    from app.services import speech_service
+    from app.services.audio_decoder import AudioDecodeError
+
+    pass_count["n"] = 0
+    real_decoder = speech_service.decode_audio_bytes_to_pcm16k
+
+    def fail_final_decode(raw_bytes: bytes, is_final: bool = False):
+        if is_final:
+            raise AudioDecodeError("Corrupt tail frame")
+        return real_decoder(raw_bytes, is_final=is_final)
+
+    monkeypatch.setattr(speech_service, "decode_audio_bytes_to_pcm16k", fail_final_decode)
+
+    with client.websocket_connect("/api/ws/transcribe") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_bytes(webm_bytes[:split_point])
+        for _ in range(4):
+            if ws.receive_json().get("type") == "transcript_update":
+                break
+        ws.send_bytes(webm_bytes[split_point:])
+        for _ in range(4):
+            msg = ws.receive_json()
+            if msg.get("type") == "transcript_update" and msg.get("confirmed_text") == "Alpha beta":
+                break
+        ws.send_json({"type": "stop"})
+
+        decode_err = None
+        decode_fallback = None
+        for _ in range(6):
+            msg = ws.receive_json()
+            if msg.get("type") == "error":
+                decode_err = msg
+            elif msg.get("type") == "final":
+                decode_fallback = msg
+                break
+
+        assert decode_err is not None
+        assert decode_err["code"] == "audio_decode_error"
+        assert decode_fallback is not None
+        assert decode_fallback["is_final"] is False
+        assert decode_fallback["status"] == "error"
+        assert decode_fallback["code"] == "audio_decode_error"
+        assert decode_fallback["transcript"] == "Alpha beta gamma pending"
+

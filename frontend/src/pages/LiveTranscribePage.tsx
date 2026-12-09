@@ -24,6 +24,7 @@ import { useAuth } from '../context/AuthContext'
 import { useToast } from '../context/ToastContext'
 import type { LiveTranscriptMessage } from '../types'
 import { countWords, formatDuration } from '../utils/format'
+import { resolveFinalMessageOutcome } from '../utils/finalMessage'
 
 type RecordingStatus =
   | 'idle'
@@ -427,21 +428,26 @@ export function LiveTranscribePage() {
             finalizeFallbackRef.current = null
           }
           setServerProcessing(false)
-          const finalText = (msg.transcript || msg.full_text || '').trim()
-          setConfirmedText(finalText)
+          const outcome = resolveFinalMessageOutcome(
+            msg,
+            confirmedTextRef.current,
+            interimTextRef.current
+          )
+          setConfirmedText(outcome.resolvedText)
           setInterimText('')
           if (msg.language) setDetectedLanguage(msg.language)
           if (msg.detected_languages) setDetectedLanguages(msg.detected_languages)
           if (typeof msg.language_probability === 'number') {
             setLanguageConfidence(msg.language_probability)
           }
-          setStatus('completed')
           closeWebSocket()
-          if (!finalText) {
-            showToast('Recording stopped. No audible speech was detected.', 'info')
+          if (outcome.failed) {
+            setStatus('error')
+            setErrorMessage(outcome.errorMessage)
           } else {
-            showToast('Transcription finalized and ready to save.', 'success')
+            setStatus('completed')
           }
+          showToast(outcome.toastMessage, outcome.toastType)
         } else if (msg.type === 'error') {
           setServerProcessing(false)
           setErrorMessage(msg.message || 'Speech recognition encountered an error.')
@@ -754,12 +760,19 @@ export function LiveTranscribePage() {
     }
     const cleanTitle = title.trim() || formatDefaultTitle()
 
+    const resolvedSaveLanguage =
+      detectedLanguage && detectedLanguage !== 'auto'
+        ? detectedLanguage
+        : languageHint !== 'auto'
+          ? languageHint
+          : 'unknown'
+
     setIsSaving(true)
     try {
       const created = await transcriptionsApi.create({
         title: cleanTitle,
         transcript: cleanTranscript,
-        language: detectedLanguage === 'auto' ? 'en' : detectedLanguage,
+        language: resolvedSaveLanguage,
         duration: Number(elapsedSeconds.toFixed(2)),
         client_request_id: clientRequestIdRef.current,
       })
@@ -1025,7 +1038,9 @@ export function LiveTranscribePage() {
                     ? 'Listening to your microphone... Speak naturally in English, Hindi, or mixed Hinglish.'
                     : status === 'completed'
                       ? 'No speech was captured during this recording.'
-                      : 'Click "Start Recording" and begin speaking. Near-real-time transcript updates will appear here.'}
+                      : status === 'error'
+                        ? 'Finalization failed before speech could be finalized.'
+                        : 'Click "Start Recording" and begin speaking. Near-real-time transcript updates will appear here.'}
                 </p>
               </div>
             )}
@@ -1080,7 +1095,11 @@ export function LiveTranscribePage() {
                 ) : (
                   <Save className="h-4 w-4" />
                 )}
-                {isSaving ? 'Saving...' : 'Save Transcription'}
+                {isSaving
+                  ? 'Saving...'
+                  : status === 'error'
+                    ? 'Save Partial Transcript'
+                    : 'Save Transcription'}
               </button>
             )}
           </div>

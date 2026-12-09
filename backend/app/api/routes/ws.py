@@ -18,8 +18,12 @@ from app.core.config import settings
 from app.core.database import SessionLocal
 from app.services.audio_decoder import AudioDecodeError
 from app.services.speech_service import (
+    PRIMARY_LANGUAGES,
     StreamingTranscriptionSession,
     TranscriptStateUpdate,
+    _append_text_segment,
+    _deduplicate_overlap_prefix,
+    classify_mixed_language,
     speech_engine,
 )
 
@@ -51,6 +55,51 @@ def _serialize_update(update: TranscriptStateUpdate, msg_type: str) -> dict:
         "is_final": update.is_final,
         "has_speech": update.has_speech,
         "segments": [asdict(s) for s in update.segments],
+    }
+
+
+def build_final_fallback_payload(
+    session: StreamingTranscriptionSession,
+    error_code: str = "finalization_failed",
+    error_message: str = "Final transcription could not be completed.",
+) -> dict:
+    """
+    Build a fallback final payload preserving confirmed_text and deduplicated
+    pending interim_text without marking final inference complete.
+    """
+    confirmed = session.confirmed_text.strip()
+    pending_interim = session.interim_text.strip()
+    fallback_text = confirmed
+    if pending_interim:
+        deduped_interim = _deduplicate_overlap_prefix(
+            confirmed,
+            pending_interim,
+            allow_single_word=True,
+        )
+        if deduped_interim:
+            fallback_text = _append_text_segment(confirmed, deduped_interim)
+
+    fallback_lang, detected_langs = classify_mixed_language(
+        text=fallback_text,
+        lang_counts=session.lang_counts,
+        fallback_lang=session.last_language,
+    )
+    return {
+        "type": "final",
+        "confirmed_text": fallback_text,
+        "interim_text": "",
+        "full_text": fallback_text,
+        "transcript": fallback_text,
+        "language": fallback_lang,
+        "detected_languages": detected_langs,
+        "language_probability": session.last_language_probability,
+        "duration": session.total_duration_sec,
+        "is_final": False,
+        "has_speech": bool(fallback_text),
+        "segments": [],
+        "status": "error",
+        "code": error_code,
+        "message": error_message,
     }
 
 
@@ -221,22 +270,16 @@ async def websocket_transcribe(
                 disconnect_event.set()
                 return False
 
-    async def emit_final_fallback() -> None:
+    async def emit_final_fallback(
+        error_code: str = "finalization_failed",
+        error_message: str = "Final transcription could not be completed.",
+    ) -> None:
         await safe_send(
-            {
-                "type": "final",
-                "confirmed_text": session.confirmed_text,
-                "interim_text": "",
-                "full_text": session.confirmed_text,
-                "transcript": session.confirmed_text,
-                "language": session.last_language,
-                "detected_languages": [],
-                "language_probability": session.last_language_probability,
-                "duration": session.total_duration_sec,
-                "is_final": True,
-                "has_speech": bool(session.confirmed_text),
-                "segments": [],
-            }
+            build_final_fallback_payload(
+                session=session,
+                error_code=error_code,
+                error_message=error_message,
+            )
         )
 
     async def inference_loop() -> None:
@@ -251,6 +294,8 @@ async def websocket_transcribe(
                 if stop_event.is_set():
                     if not await safe_send({"type": "status", "status": "finalizing"}):
                         break
+                    error_code: str | None = None
+                    error_message: str | None = None
                     try:
                         final_update = await loop.run_in_executor(
                             speech_engine.get_executor(),
@@ -259,23 +304,31 @@ async def websocket_transcribe(
                             True,
                         )
                     except AudioDecodeError as exc:
+                        error_code = "audio_decode_error"
+                        error_message = str(exc)
                         await safe_send(
-                            {"type": "error", "code": "audio_decode_error", "message": str(exc)}
+                            {"type": "error", "code": error_code, "message": error_message}
                         )
                         final_update = None
                     except Exception as exc:
                         logger.exception("Error finalizing transcription")
+                        error_code = "transcription_error"
+                        error_message = f"Failed to finalize transcript: {exc}"
                         await safe_send(
                             {
                                 "type": "error",
-                                "code": "transcription_error",
-                                "message": f"Failed to finalize transcript: {exc}",
+                                "code": error_code,
+                                "message": error_message,
                             }
                         )
                         final_update = None
 
                     if final_update is None:
-                        await emit_final_fallback()
+                        await emit_final_fallback(
+                            error_code=error_code or "finalization_failed",
+                            error_message=error_message
+                            or "Final transcription could not be completed.",
+                        )
                     else:
                         await safe_send(_serialize_update(final_update, "final"))
                     break
@@ -334,6 +387,25 @@ async def websocket_transcribe(
                                     "status": "listening",
                                     "duration": update.duration,
                                 }
+                            )
+
+                    # Decode chunks that arrived while Whisper was running before checking coalesce
+                    if (
+                        not disconnect_event.is_set()
+                        and not stop_event.is_set()
+                        and not pause_flush_event.is_set()
+                        and not session.is_paused
+                        and session.has_undecoded_bytes()
+                    ):
+                        try:
+                            await loop.run_in_executor(
+                                speech_engine.get_executor(),
+                                session.decode_accumulated_audio,
+                                False,
+                            )
+                        except AudioDecodeError as exc:
+                            await safe_send(
+                                {"type": "error", "code": "audio_decode_error", "message": str(exc)}
                             )
 
                     # Immediately coalesce if more audio or stop arrived during inference
@@ -418,20 +490,21 @@ async def websocket_transcribe(
                     )
                     continue
 
-                try:
-                    await loop.run_in_executor(
-                        speech_engine.get_executor(),
-                        session.decode_accumulated_audio,
-                        False,
-                    )
-                except AudioDecodeError as exc:
-                    await safe_send(
-                        {"type": "error", "code": "audio_decode_error", "message": str(exc)}
-                    )
-                    continue
+                if session.current_stream_duration_sec <= 0.0 or not session.is_inferring():
+                    try:
+                        await loop.run_in_executor(
+                            speech_engine.get_executor(),
+                            session.decode_accumulated_audio,
+                            False,
+                        )
+                    except AudioDecodeError as exc:
+                        await safe_send(
+                            {"type": "error", "code": "audio_decode_error", "message": str(exc)}
+                        )
+                        continue
 
-                if session.should_run_inference():
-                    infer_event.set()
+                    if session.should_run_inference():
+                        infer_event.set()
 
             elif text_payload is not None:
                 try:
@@ -467,6 +540,10 @@ async def websocket_transcribe(
                 elif action == "config":
                     hint = str(data.get("language_hint", "auto")).lower().strip()
                     session.language_hint = hint if hint in {"auto", "hi", "en"} else "auto"
+                    if not session.lang_counts:
+                        session.last_language = (
+                            session.language_hint if session.language_hint in PRIMARY_LANGUAGES else "auto"
+                        )
                     await safe_send(
                         {
                             "type": "status",

@@ -16,7 +16,7 @@ import { ApiError, transcriptionsApi } from '../api/client'
 import { ConfirmModal, LanguageBadge, Skeleton } from '../components/ui/Primitives'
 import { useToast } from '../context/ToastContext'
 import type { Transcription } from '../types'
-import { countWords, formatDateTime, formatHumanDuration } from '../utils/format'
+import { countWords, formatDateTime, formatHumanDuration, getLanguageLabel } from '../utils/format'
 
 export function TranscriptionDetailPage() {
   const { id } = useParams<{ id: string }>()
@@ -228,6 +228,9 @@ export function TranscriptionDetailPage() {
                   <option value="en">English (en)</option>
                   <option value="hi">Hindi (hi)</option>
                   <option value="mixed">Mixed (mixed)</option>
+                  {!['hi-en', 'en', 'hi', 'mixed'].includes(editLanguage) && editLanguage && (
+                    <option value={editLanguage}>{getLanguageLabel(editLanguage)}</option>
+                  )}
                 </select>
               </div>
             </div>
