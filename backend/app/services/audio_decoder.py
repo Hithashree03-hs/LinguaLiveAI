@@ -110,10 +110,44 @@ def decode_audio_bytes_to_pcm16k(raw_bytes: bytes, is_final: bool = False) -> np
     return pcm
 
 
+def _abs_and_rms(pcm: np.ndarray) -> tuple[np.ndarray, float, float]:
+    if pcm.size == 0:
+        return np.empty(0, dtype=np.float32), 0.0, 0.0
+    abs_pcm = np.abs(pcm)
+    rms = float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
+    return abs_pcm, rms, float(np.max(abs_pcm))
+
+
 def is_audio_effectively_silent(pcm: np.ndarray, rms_threshold: float = 0.0012) -> bool:
-    """Return True when PCM buffer contains negligible acoustic energy."""
+    """Return True when PCM buffer contains negligible acoustic energy or only a tiny click."""
     if pcm.size == 0:
         return True
-    rms = float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
-    peak = float(np.max(np.abs(pcm)))
-    return rms < rms_threshold and peak < 0.005
+    abs_pcm, rms, peak = _abs_and_rms(pcm)
+    if rms >= rms_threshold:
+        return False
+    if peak < 0.005:
+        return True
+    p98 = float(np.percentile(abs_pcm, 98))
+    return p98 < 0.004
+
+
+def has_audible_speech_frame(
+    pcm: np.ndarray,
+    frame_rms_threshold: float = 0.0045,
+    frame_samples: int = 3200,
+) -> bool:
+    """Return True if any 200ms frame holds enough energy to justify an un-VADed final retry."""
+    if pcm.size == 0:
+        return False
+    abs_pcm, rms, _ = _abs_and_rms(pcm)
+    if rms >= frame_rms_threshold:
+        return True
+    if pcm.size <= frame_samples:
+        return rms >= frame_rms_threshold
+    step = max(1, frame_samples // 2)
+    for offset in range(0, pcm.size - frame_samples + 1, step):
+        frame = abs_pcm[offset : offset + frame_samples]
+        if float(np.sqrt(np.mean(np.square(frame, dtype=np.float64)))) >= frame_rms_threshold:
+            return True
+    tail = abs_pcm[-frame_samples:]
+    return float(np.sqrt(np.mean(np.square(tail, dtype=np.float64)))) >= frame_rms_threshold

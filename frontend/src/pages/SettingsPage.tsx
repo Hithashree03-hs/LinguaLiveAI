@@ -189,7 +189,8 @@ export function SettingsPage() {
             onChange={(e) => handleLanguageDefaultChange(e.target.value)}
             className="w-full max-w-xs rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           >
-            <option value="auto">Auto-Detect (Hindi + English)</option>
+            <option value="auto">Auto-Detect (All Languages)</option>
+            <option value="hi-en">Hinglish (Hindi + English)</option>
             <option value="hi">Hindi (hi)</option>
             <option value="en">English (en)</option>
           </select>

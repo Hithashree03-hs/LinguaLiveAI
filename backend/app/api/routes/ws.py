@@ -246,7 +246,7 @@ async def websocket_transcribe(
     )
 
     normalized_lang = language.strip().lower() if language else "auto"
-    if normalized_lang not in {"auto", "hi", "en"}:
+    if normalized_lang not in {"auto", "hi", "en", "hi-en"}:
         normalized_lang = "auto"
 
     session = StreamingTranscriptionSession(language_hint=normalized_lang)
@@ -596,10 +596,13 @@ async def websocket_transcribe(
 
                 elif action == "config":
                     hint = str(data.get("language_hint", "auto")).lower().strip()
-                    session.language_hint = hint if hint in {"auto", "hi", "en"} else "auto"
+                    session.language_hint = hint if hint in {"auto", "hi", "en", "hi-en"} else "auto"
                     if not session.lang_counts:
                         session.last_language = (
-                            session.language_hint if session.language_hint in PRIMARY_LANGUAGES else "auto"
+                            session.language_hint
+                            if session.language_hint in PRIMARY_LANGUAGES
+                            or session.language_hint == "hi-en"
+                            else "auto"
                         )
                     await safe_send(
                         {

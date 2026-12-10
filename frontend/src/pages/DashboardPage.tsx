@@ -207,7 +207,7 @@ export function DashboardPage() {
                 </span>
                 <Languages className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
               </div>
-              <p className="mt-3 truncate text-2xl font-semibold text-slate-900 dark:text-white">
+              <p className="mt-3 text-xl font-semibold leading-tight break-words text-slate-900 sm:text-2xl dark:text-white">
                 {topLanguage === 'None yet' ? '—' : getLanguageLabel(topLanguage)}
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">

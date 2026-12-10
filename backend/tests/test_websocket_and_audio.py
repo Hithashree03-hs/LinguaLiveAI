@@ -2918,3 +2918,81 @@ def test_websocket_stop_normalizes_invalid_hint_and_finalizes_short_tail_once(cl
                 assert msg["transcript"] == "कृपया रिपोर्ट सेव करें"
                 assert msg["language"] == "hi"
                 break
+
+    # Explicit Hinglish ('hi-en') hint is accepted cleanly over WebSocket
+    with client.websocket_connect("/api/ws/transcribe?language=hi-en") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        ready_msg = ws.receive_json()
+        assert ready_msg["type"] == "ready"
+        assert ready_msg["language_hint"] == "hi-en"
+        ws.send_json({"type": "config", "language_hint": "hi-en"})
+        cfg_msg = ws.receive_json()
+        assert cfg_msg == {
+            "type": "status",
+            "status": "configured",
+            "language_hint": "hi-en",
+        }
+
+
+def test_silence_click_and_hallucination_suppression() -> None:
+    """
+    Verify:
+    1) Silence with DC bias or a tiny startup click is treated as effectively silent.
+    2) Low noise with only a click skips un-VADed final fallback retries.
+    3) Un-VADed fallback hallucinations such as "I'm sorry." are suppressed.
+    """
+    from types import SimpleNamespace
+    from app.services.audio_decoder import has_audible_speech_frame, is_audio_effectively_silent
+    from app.services.speech_service import SpeechEngine, _is_silence_hallucination_text
+
+    # 1. Silence with a brief startup click transient must still count as silent
+    click_silence = np.zeros(16000 * 2, dtype=np.float32)
+    click_silence[10:20] = 0.03
+    assert is_audio_effectively_silent(click_silence) is True
+    assert has_audible_speech_frame(click_silence) is False
+
+    # 2. Continuous subtle white noise below speech frame floor must skip un-VADed retry
+    rng = np.random.default_rng(7)
+    subtle_noise = rng.normal(0.0, 0.0014, 16000 * 2).astype(np.float32)
+    subtle_noise[50] = 0.015
+    assert has_audible_speech_frame(subtle_noise) is False
+
+    class VadStripsAndHallucinatesModel:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def transcribe(self, audio_pcm, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs.get("vad_filter"):
+                return [], SimpleNamespace(language="en", language_probability=0.4, duration_after_vad=0.0)
+            seg = SimpleNamespace(start=0.0, end=1.0, text="I'm sorry.", no_speech_prob=0.82)
+            return [seg], SimpleNamespace(language="en", language_probability=0.9, duration_after_vad=1.0)
+
+    # Low noise skips the second un-VADed fallback completely
+    noise_engine = SpeechEngine()
+    noise_model = VadStripsAndHallucinatesModel()
+    noise_engine._model = noise_model  # type: ignore[assignment]
+    segs, lang, prob = noise_engine.transcribe_window(
+        subtle_noise, language_hint="en", allow_vad_fallback=True
+    )
+    assert segs == []
+    assert lang in ("unknown", "en")
+    assert len(noise_model.calls) == 1
+    assert noise_model.calls[0]["vad_filter"] is True
+
+    # 3. Even if audible un-VADed fallback fires and emits "I'm sorry.", suppress it
+    audible_hum = (0.01 * np.sin(2.0 * np.pi * 60.0 * np.linspace(0, 1.5, 24000))).astype(np.float32)
+    hum_engine = SpeechEngine()
+    hum_model = VadStripsAndHallucinatesModel()
+    hum_engine._model = hum_model  # type: ignore[assignment]
+    segs_hum, _, _ = hum_engine.transcribe_window(
+        audible_hum, language_hint="en", allow_vad_fallback=True
+    )
+    assert segs_hum == []
+    assert len(hum_model.calls) == 2
+
+    # 4. Phrase matcher detects classic silence cliches cleanly
+    assert _is_silence_hallucination_text("I'm sorry.") is True
+    assert _is_silence_hallucination_text("Thank you.") is True
+    assert _is_silence_hallucination_text("Today we are reviewing the database schema.") is False
+

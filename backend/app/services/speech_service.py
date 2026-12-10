@@ -26,6 +26,7 @@ from app.core.config import settings
 from app.services.audio_decoder import (
     TARGET_SAMPLE_RATE,
     decode_audio_bytes_to_pcm16k,
+    has_audible_speech_frame,
     is_audio_effectively_silent,
 )
 
@@ -84,6 +85,19 @@ _ENGLISH_TRANSLATION_FILLERS = frozenset({
     "yesterday", "always", "already", "people", "something", "nothing",
     "everything", "enjoying", "celebrating",
 })
+
+_SILENCE_HALLUCINATION_PHRASES = frozenset({
+    "i'm sorry", "im sorry", "sorry", "thank you", "thank you very much",
+    "thanks", "thanks for watching", "thanks for listening", "bye", "bye bye",
+    "goodbye", "you", "hmm", "uh", "um", "अं", "धन्यवाद", "शुक्रिया",
+})
+
+
+def _is_silence_hallucination_text(text: str) -> bool:
+    cleaned = _normalize_segment_text(text)
+    if not cleaned:
+        return True
+    return cleaned in _SILENCE_HALLUCINATION_PHRASES
 
 
 @dataclass(slots=True)
@@ -727,8 +741,8 @@ def classify_mixed_language(
     if detected:
         return detected[0], detected
 
-    if fallback_lang and fallback_lang in PRIMARY_LANGUAGES:
-        return fallback_lang, [fallback_lang]
+    if fallback_lang and (fallback_lang in PRIMARY_LANGUAGES or fallback_lang == "hi-en"):
+        return fallback_lang, [fallback_lang] if fallback_lang in PRIMARY_LANGUAGES else []
 
     return "auto", []
 
@@ -912,7 +926,8 @@ class SpeechEngine:
             if options.no_speech_threshold is not None:
                 should_skip = result.no_speech_prob > options.no_speech_threshold
                 if (
-                    options.log_prob_threshold is not None
+                    result.no_speech_prob < 0.85
+                    and options.log_prob_threshold is not None
                     and avg_logprob_single > options.log_prob_threshold
                 ):
                     should_skip = False
@@ -1020,6 +1035,14 @@ class SpeechEngine:
                     encoder_output=encoder_output,
                 )
             )
+        if raw_segments:
+            avg_no_speech = sum(
+                float(getattr(seg, "no_speech_prob", 0.0) or 0.0) for seg in raw_segments
+            ) / len(raw_segments)
+            joined_raw = " ".join((getattr(seg, "text", "") or "").strip() for seg in raw_segments)
+            if avg_no_speech >= 0.72 and _is_silence_hallucination_text(joined_raw):
+                raw_segments = []
+
         avg_lp = (
             sum(float(getattr(seg, "avg_logprob", 0.0)) for seg in raw_segments) / len(raw_segments)
             if raw_segments
@@ -1309,9 +1332,11 @@ class SpeechEngine:
                 hi_lat = _latin_word_set(hi_words)
                 en_lat = _latin_word_set(en_words)
                 non_en_latin = [w for w in hi_lat if w not in en_lat and len(w) >= 2]
+                deva_word_count = sum(1 for _, _, wt, _ in hi_words if _DEVANAGARI_RE.search(wt))
+                has_roman_hindi = any(w in _ROMAN_HINDI_WORDS for w in hi_lat)
                 if allow_vad_fallback and (
-                    len(non_en_latin) >= 3
-                    or (not _DEVANAGARI_RE.search(hi_text) and raw_lang_normalized == "hi" and raw_prob >= 0.80)
+                    (not _DEVANAGARI_RE.search(hi_text) and raw_lang_normalized == "hi" and raw_prob >= 0.80)
+                    or (len(non_en_latin) >= 3 and (has_roman_hindi or deva_word_count < 2))
                 ):
                     pure_segs_raw, _, pure_avg_lp = self._decode_with_encoder(
                         model=model,
@@ -1425,6 +1450,10 @@ class SpeechEngine:
             )
             collected_words = [w[:3] for w in primary_words] if use_word_timestamps else []
 
+        if group_chunks is None and collected and _is_silence_hallucination_text(" ".join(s[2] for s in collected)):
+            collected = []
+            collected_words = []
+
         if lang_arg is not None:
             lang = lang_arg
             prob = 1.0
@@ -1460,7 +1489,7 @@ class SpeechEngine:
         if audio_pcm.size == 0 or is_audio_effectively_silent(audio_pcm):
             return [], "unknown", 0.0
 
-        lang_arg = None if not language_hint or language_hint == "auto" else language_hint
+        lang_arg = None if not language_hint or language_hint in ("auto", "hi-en") else language_hint
         # Only pass initial_prompt when explicit language is selected or context is long,
         # preventing a single English opener from biasing automatic Hindi detection.
         prompt_arg = (
@@ -1860,6 +1889,9 @@ class SpeechEngine:
                     TARGET_SAMPLE_RATE,
                 )
             collected, primary_words = _collect_hypothesis(segments_iter)
+            if not use_vad and collected and _is_silence_hallucination_text(" ".join(s[2] for s in collected)):
+                collected = []
+                primary_words = []
             logger.info(
                 "Whisper primary decode finished: language=%s audio_dur=%.2fs segments=%d elapsed_ms=%.1f",
                 decode_lang or "auto",
@@ -2011,6 +2043,7 @@ class SpeechEngine:
                 and not segment_tuples
                 and not skipped_for_noise
                 and vad_heavily_stripped
+                and has_audible_speech_frame(audio_pcm)
             ):
                 logger.info(
                     "VAD removed speech on final audio (audio=%.2fs, after_vad=%s); retrying once without VAD.",
@@ -2018,6 +2051,17 @@ class SpeechEngine:
                     f"{duration_after_vad:.2f}s" if duration_after_vad is not None else "n/a",
                 )
                 segment_tuples, detected_lang, lang_prob, _, final_words, _ = _run_transcribe(False)
+            elif (
+                allow_vad_fallback
+                and not segment_tuples
+                and not skipped_for_noise
+                and vad_heavily_stripped
+            ):
+                logger.info(
+                    "Skipping un-VADed final retry on silent audio (audio=%.2fs, after_vad=%s).",
+                    original_duration,
+                    f"{duration_after_vad:.2f}s" if duration_after_vad is not None else "n/a",
+                )
 
         if word_timestamps_out is not None and final_words:
             word_timestamps_out.extend(final_words)
@@ -2076,10 +2120,18 @@ class StreamingTranscriptionSession:
         self._overlap_retained: bool = False
 
         self.lang_counts: Counter[str] = Counter()
-        self.last_language: str = self.language_hint if self.language_hint in PRIMARY_LANGUAGES else "auto"
+        self.last_language: str = (
+            self.language_hint
+            if self.language_hint in PRIMARY_LANGUAGES or self.language_hint == "hi-en"
+            else "auto"
+        )
         self.last_language_probability: float = 0.0
         self.is_paused: bool = False
         self.finalized: bool = False
+
+    @property
+    def _is_auto_or_bilingual(self) -> bool:
+        return self.language_hint in ("auto", "hi-en")
 
     def is_inferring(self) -> bool:
         return self._inferring
@@ -2107,7 +2159,7 @@ class StreamingTranscriptionSession:
                 return True
             if self.last_transcribed_audio_sec == 0.0:
                 startup_min_audio = settings.STREAM_MIN_AUDIO_SEC
-                if self.language_hint == "auto":
+                if self._is_auto_or_bilingual:
                     startup_min_audio = max(
                         startup_min_audio,
                         AUTO_FIRST_WINDOW_MIN_AUDIO_SEC,
@@ -2213,7 +2265,7 @@ class StreamingTranscriptionSession:
         total_sec = self.current_stream_duration_sec
         window_dur = total_sec - self.window_start_sec
         is_first_auto_window = (
-            self.language_hint == "auto" and self.last_transcribed_audio_sec == 0.0
+            self._is_auto_or_bilingual and self.last_transcribed_audio_sec == 0.0
         )
         min_audio = (
             max(settings.STREAM_MIN_AUDIO_SEC, AUTO_FIRST_WINDOW_MIN_AUDIO_SEC)
@@ -2273,7 +2325,7 @@ class StreamingTranscriptionSession:
             is_final=True,
             has_speech=bool(self.confirmed_text),
             allow_script_inference=(
-                self.language_hint == "hi"
+                self.language_hint in ("hi", "hi-en")
                 or bool(self.lang_counts)
                 or _has_mixed_script(self.confirmed_text)
             ),
@@ -2294,7 +2346,7 @@ class StreamingTranscriptionSession:
             with self._data_lock:
                 total_sec = float(self._pcm.size) / float(TARGET_SAMPLE_RATE)
                 first_auto_window_too_short = (
-                    self.language_hint == "auto"
+                    self._is_auto_or_bilingual
                     and self.last_transcribed_audio_sec == 0.0
                     and total_sec - self.window_start_sec < AUTO_FIRST_WINDOW_MIN_AUDIO_SEC
                 )
@@ -2313,7 +2365,7 @@ class StreamingTranscriptionSession:
 
             beam_size = 2 if is_final else 1
             prior_lang: str | None = None
-            if self.language_hint == "auto" and self.lang_counts:
+            if self._is_auto_or_bilingual and self.lang_counts:
                 if (
                     self.prev_hypothesis_lang in PRIMARY_LANGUAGES
                     and self.lang_counts.get(self.prev_hypothesis_lang, 0) > 0
@@ -2370,7 +2422,7 @@ class StreamingTranscriptionSession:
 
         accept_lang = False
         if detected_lang and detected_lang not in ("unknown", "auto"):
-            if self.language_hint != "auto":
+            if not self._is_auto_or_bilingual:
                 accept_lang = True
             elif detected_lang in PRIMARY_LANGUAGES and lang_prob >= SESSION_PRIOR_MIN_CONFIDENCE:
                 accept_lang = True
@@ -2394,9 +2446,9 @@ class StreamingTranscriptionSession:
 
         hypothesis_text = " ".join(s[2] for s in abs_segments)
         hypothesis_lang = detected_lang
-        if self.language_hint == "auto" and _has_mixed_script(hypothesis_text):
+        if self._is_auto_or_bilingual and _has_mixed_script(hypothesis_text):
             hypothesis_lang = "hi-en"
-        elif self.language_hint == "auto" and _DEVANAGARI_RE.search(hypothesis_text):
+        elif self._is_auto_or_bilingual and _DEVANAGARI_RE.search(hypothesis_text):
             hypothesis_lang = "hi"
 
         # Preserve prior stabilized segment(s) in their native script when a
@@ -2406,7 +2458,7 @@ class StreamingTranscriptionSession:
         # starts with the previous script, do not treat it as an overwritten
         # single-script translation or spawn a redundant second tail pass.
         if (
-            self.language_hint == "auto"
+            self._is_auto_or_bilingual
             and self.prev_hypothesis_segments
             and self.prev_hypothesis_lang not in ("unknown", "", "hi-en", hypothesis_lang)
             and hypothesis_lang not in ("unknown", "")
@@ -2479,7 +2531,7 @@ class StreamingTranscriptionSession:
                             "audio_pcm": tail_pcm,
                             "language_hint": (
                                 detected_lang
-                                if self.language_hint != "auto"
+                                if not self._is_auto_or_bilingual
                                 and detected_lang in PRIMARY_LANGUAGES
                                 else self.language_hint
                             ),
@@ -2489,7 +2541,7 @@ class StreamingTranscriptionSession:
                         }
                         if (
                             self._supports_prior_lang_kw
-                            and self.language_hint != "auto"
+                            and not self._is_auto_or_bilingual
                             and detected_lang in PRIMARY_LANGUAGES
                         ):
                             tail_kwargs["session_prior_lang"] = detected_lang
@@ -2500,7 +2552,7 @@ class StreamingTranscriptionSession:
                             detected_lang = tail_lang
                             lang_prob = tail_prob
                             tail_accept = (
-                                self.language_hint != "auto"
+                                not self._is_auto_or_bilingual
                                 or (
                                     tail_lang in PRIMARY_LANGUAGES
                                     and tail_prob >= SESSION_PRIOR_MIN_CONFIDENCE
@@ -2759,7 +2811,9 @@ class StreamingTranscriptionSession:
         full_text = _append_text_segment(self.confirmed_text, self.interim_text)
         if allow_script_inference is None:
             allow_script_inference = (
-                self.language_hint == "hi" or bool(self.lang_counts) or _has_mixed_script(full_text)
+                self.language_hint in ("hi", "hi-en")
+                or bool(self.lang_counts)
+                or _has_mixed_script(full_text)
             )
         primary_lang, detected_langs = classify_mixed_language(
             text=full_text,

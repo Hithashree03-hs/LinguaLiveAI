@@ -78,14 +78,14 @@ export function LiveTranscribePage() {
   const [reconnectAttempt, setReconnectAttempt] = useState(0)
   const [serverProcessing, setServerProcessing] = useState(false)
 
-  const [languageHint, setLanguageHint] = useState<'auto' | 'hi' | 'en'>(() => {
+  const [languageHint, setLanguageHint] = useState<'auto' | 'hi-en' | 'hi' | 'en'>(() => {
     const saved = localStorage.getItem('lingualive_default_lang')
-    return saved === 'hi' || saved === 'en' ? saved : 'auto'
+    return saved === 'hi' || saved === 'en' || saved === 'hi-en' ? saved : 'auto'
   })
 
   const [confirmedText, setConfirmedText] = useState('')
   const [interimText, setInterimText] = useState('')
-  const [detectedLanguage, setDetectedLanguage] = useState('auto')
+  const [detectedLanguage, setDetectedLanguage] = useState<string>(languageHint)
   const [detectedLanguages, setDetectedLanguages] = useState<string[]>([])
   const [languageConfidence, setLanguageConfidence] = useState<number>(0)
 
@@ -128,7 +128,7 @@ export function LiveTranscribePage() {
     stopSentAt: number | null
   } | null>(null)
   const manualStopRef = useRef(false)
-  const transcriptEndRef = useRef<HTMLDivElement | null>(null)
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     statusRef.current = status
@@ -152,7 +152,9 @@ export function LiveTranscribePage() {
     .trim()
 
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    const container = transcriptScrollRef.current
+    if (!container || (!confirmedText && !interimText)) return
+    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' })
   }, [confirmedText, interimText])
 
   const clearTimers = useCallback(() => {
@@ -642,7 +644,7 @@ export function LiveTranscribePage() {
     setCopied(false)
     setConfirmedText('')
     setInterimText('')
-    setDetectedLanguage(languageHint === 'auto' ? 'auto' : languageHint)
+    setDetectedLanguage(languageHint)
     setDetectedLanguages([])
     setLanguageConfidence(0)
     setElapsedSeconds(0)
@@ -857,6 +859,9 @@ export function LiveTranscribePage() {
     setStatus('idle')
     setConfirmedText('')
     setInterimText('')
+    setDetectedLanguage(languageHint)
+    setDetectedLanguages([])
+    setLanguageConfidence(0)
     setElapsedSeconds(0)
     accumulatedMsRef.current = 0
     activeSegmentStartMsRef.current = null
@@ -1073,10 +1078,19 @@ export function LiveTranscribePage() {
                 aria-label="Speech language mode"
                 disabled={isLiveSession || status === 'finalizing'}
                 value={languageHint}
-                onChange={(e) => setLanguageHint(e.target.value as 'auto' | 'hi' | 'en')}
+                onChange={(e) => {
+                  const nextHint = e.target.value as 'auto' | 'hi-en' | 'hi' | 'en'
+                  setLanguageHint(nextHint)
+                  if (!isLiveSession && status !== 'finalizing') {
+                    setDetectedLanguage(nextHint)
+                    setDetectedLanguages([])
+                    setLanguageConfidence(0)
+                  }
+                }}
                 className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 outline-none focus:border-brand-500 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
-                <option value="auto">Auto-Detect (Hindi + English)</option>
+                <option value="auto">Auto-Detect (All Languages)</option>
+                <option value="hi-en">Hinglish (Hindi + English)</option>
                 <option value="hi">Hindi Hint (hi)</option>
                 <option value="en">English Hint (en)</option>
               </select>
@@ -1150,7 +1164,10 @@ export function LiveTranscribePage() {
             </div>
           </div>
 
-          <div className="custom-scrollbar min-h-[240px] max-h-[380px] overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50/70 p-5 text-base leading-relaxed dark:border-slate-800 dark:bg-slate-950/60">
+          <div
+            ref={transcriptScrollRef}
+            className="custom-scrollbar min-h-[240px] max-h-[380px] overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50/70 p-5 text-base leading-relaxed dark:border-slate-800 dark:bg-slate-950/60"
+          >
             {combinedTranscript ? (
               <p className="whitespace-pre-wrap text-slate-900 dark:text-slate-100">
                 <span>{confirmedText}</span>
@@ -1173,7 +1190,6 @@ export function LiveTranscribePage() {
                 </p>
               </div>
             )}
-            <div ref={transcriptEndRef} />
           </div>
         </div>
 
