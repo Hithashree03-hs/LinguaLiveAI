@@ -26,6 +26,7 @@ import type { LiveTranscriptMessage } from '../types'
 import { countWords, formatDuration } from '../utils/format'
 import { resolveFinalMessageOutcome } from '../utils/finalMessage'
 import { shouldRefreshFinalizationWatchdog } from '../utils/finalizationWatchdog'
+import { finalizeStopOverSocket } from '../utils/stopFinalization'
 
 type RecordingStatus =
   | 'idle'
@@ -101,6 +102,7 @@ export function LiveTranscribePage() {
   // Refs for clean async WebSocket + MediaRecorder orchestration
   const wsRef = useRef<WebSocket | null>(null)
   const wsReadyRef = useRef(false)
+  const readyWaitersRef = useRef<Set<() => void>>(new Set())
   const mediaStreamRef = useRef<MediaStream | null>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
@@ -209,8 +211,49 @@ export function LiveTranscribePage() {
     setAnalyserNode(null)
   }, [])
 
+  const resolveSocketWaiters = useCallback(() => {
+    readyWaitersRef.current.forEach((resolve) => resolve())
+  }, [])
+
+  const waitForSocketReady = useCallback((targetWs: WebSocket, timeoutMs: number): Promise<void> => {
+    const alreadySettled =
+      wsRef.current !== targetWs ||
+      (targetWs.readyState === WebSocket.OPEN && wsReadyRef.current) ||
+      targetWs.readyState > WebSocket.OPEN
+    if (alreadySettled) {
+      return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      let timer: number | null = null
+      const check = () => {
+        if (settled) return
+        if (
+          wsRef.current !== targetWs ||
+          (targetWs.readyState === WebSocket.OPEN && wsReadyRef.current) ||
+          targetWs.readyState > WebSocket.OPEN
+        ) {
+          cleanup()
+        }
+      }
+      const cleanup = () => {
+        if (settled) return
+        settled = true
+        readyWaitersRef.current.delete(check)
+        if (timer !== null) {
+          window.clearTimeout(timer)
+        }
+        resolve()
+      }
+      readyWaitersRef.current.add(check)
+      timer = window.setTimeout(cleanup, timeoutMs)
+      check()
+    })
+  }, [])
+
   const closeWebSocket = useCallback(() => {
     wsReadyRef.current = false
+    resolveSocketWaiters()
     if (heartbeatIntervalRef.current !== null) {
       window.clearInterval(heartbeatIntervalRef.current)
       heartbeatIntervalRef.current = null
@@ -427,6 +470,7 @@ export function LiveTranscribePage() {
 
           if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
             wsReadyRef.current = true
+            resolveSocketWaiters()
             await flushPendingChunks()
           }
         } else if (msg.type === 'status') {
@@ -506,6 +550,7 @@ export function LiveTranscribePage() {
 
       ws.onclose = (closeEvent) => {
         wsReadyRef.current = false
+        resolveSocketWaiters()
         if (heartbeatIntervalRef.current !== null) {
           window.clearInterval(heartbeatIntervalRef.current)
           heartbeatIntervalRef.current = null
@@ -582,6 +627,7 @@ export function LiveTranscribePage() {
       flushPendingChunks,
       languageHint,
       pauseTimerLoop,
+      resolveSocketWaiters,
       showToast,
       stopMediaHardware,
       token,
@@ -707,17 +753,24 @@ export function LiveTranscribePage() {
     }
     manualStopRef.current = true
     pauseTimerLoop()
+    statusRef.current = 'finalizing'
     setStatus('finalizing')
     setServerProcessing(true)
 
     const sendStopAndFinalize = async () => {
-      await chunkSendChainRef.current
-      await flushPendingChunks()
-      const ws = wsRef.current
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        const timing = finalizationTimingRef.current
-        if (timing) timing.stopSentAt = performance.now()
-        ws.send(JSON.stringify({ type: 'stop' }))
+      const result = await finalizeStopOverSocket({
+        getSocket: () => wsRef.current,
+        isSocketReady: () => wsReadyRef.current,
+        awaitChunkChain: () => chunkSendChainRef.current,
+        flushPendingChunks,
+        waitForSocketReady,
+        sendStop: (ws) => {
+          const timing = finalizationTimingRef.current
+          if (timing) timing.stopSentAt = performance.now()
+          ws.send(JSON.stringify({ type: 'stop' }))
+        },
+      })
+      if (result === 'sent') {
         finalizationTimeoutHandlerRef.current = () => {
           const timing = finalizationTimingRef.current
           if (timing) {

@@ -11,7 +11,15 @@ from types import SimpleNamespace
 
 import numpy as np
 from faster_whisper import WhisperModel
-from faster_whisper.transcribe import restore_speech_timestamps
+from faster_whisper.audio import pad_or_trim
+from faster_whisper.tokenizer import Tokenizer
+from faster_whisper.transcribe import (
+    Segment,
+    TranscriptionOptions,
+    Word,
+    get_suppressed_tokens,
+    restore_speech_timestamps,
+)
 from faster_whisper.vad import VadOptions, collect_chunks, get_speech_timestamps
 
 from app.core.config import settings
@@ -39,7 +47,30 @@ AUTO_FIRST_WINDOW_MIN_AUDIO_SEC = 3.0
 AUTO_MIN_DETECT_SPEECH_SEC = 2.0
 OTHER_LANG_MIN_CONFIDENCE = 0.72
 OTHER_LANG_MIN_DURATION_SEC = 2.5
-_HINDI_SCRIPT_ANCHOR = "नमस्ते, हिंदी और English।"
+_HINDI_SCRIPT_ANCHOR = "आज हम live meeting में discussion कर रहे हैं।"
+_PURE_HINDI_SCRIPT_ANCHOR = "यहाँ हिंदी भाषा में स्पष्ट बातचीत हो रही है।"
+
+_DEVA_CONSONANTS = {
+    "क": "k", "ख": "k", "क़": "k", "ग": "g", "घ": "g", "ग़": "g",
+    "च": "c", "छ": "c", "ज": "j", "झ": "j", "ज़": "z",
+    "ट": "t", "ठ": "t", "ड": "d", "ढ": "d", "ड़": "r", "ढ़": "r",
+    "त": "t", "थ": "t", "द": "d", "ध": "d",
+    "न": "n", "ण": "n", "ञ": "n", "ङ": "n", "ं": "n", "ँ": "n",
+    "प": "p", "फ": "f", "फ़": "f", "ब": "b", "भ": "b", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "ळ": "l", "व": "v",
+    "श": "s", "ष": "s", "स": "s", "ह": "h",
+}
+
+_ROMAN_HINDI_WORDS = frozenset({
+    "kya", "kripya", "krupya", "kripaya", "aap", "apna", "apni", "apne", "aapni",
+    "abhi", "aaj", "hum", "ham", "hain", "hai", "nahi", "nahin", "kijiye",
+    "keejiye", "dijiye", "deejiye", "kare", "karen", "karo", "karna", "kar",
+    "raha", "rahe", "rahi", "iska", "iske", "iski", "mein", "aur", "liye",
+    "saath", "sath", "namaste", "dosto", "dhanyawad", "bhi", "toh", "woh",
+    "yeh", "theek", "thik", "baad", "pehle", "kaam", "samay", "sab", "yahan",
+    "wahan", "kuch", "bahut", "achha", "accha", "bataiye", "chaliye", "humne",
+    "aapke", "aapka", "apko", "aapko", "meri", "mera", "mere", "tum", "tera",
+})
 
 
 @dataclass(slots=True)
@@ -144,6 +175,10 @@ def _hindi_probability_cluster(
 
 def _has_hindi_english_probability_support(en_prob: float, hi_cluster_prob: float) -> bool:
     """Identify probability mass split across English and the Hindi cluster."""
+    if en_prob >= 0.68 and hi_cluster_prob < 0.22:
+        return False
+    if hi_cluster_prob >= 0.68 and en_prob < 0.18:
+        return False
     return en_prob >= 0.12 and hi_cluster_prob >= 0.12 and en_prob + hi_cluster_prob >= 0.44
 
 
@@ -151,13 +186,225 @@ def _has_mixed_script(text: str) -> bool:
     return bool(_DEVANAGARI_RE.search(text) and _LATIN_RE.search(text))
 
 
+def _consonant_skeleton(text: str) -> str:
+    """Reduce Devanagari and Latin words to a rough consonant skeleton for phonetic matching."""
+    out: list[str] = []
+    for ch in text.lower():
+        if ch in _DEVA_CONSONANTS:
+            mapped = _DEVA_CONSONANTS[ch]
+        elif "a" <= ch <= "z" and ch not in "aeiou":
+            if ch == "w":
+                mapped = "v"
+            elif ch in ("q", "c"):
+                mapped = "k"
+            elif ch == "z":
+                mapped = "j"
+            else:
+                mapped = ch
+        else:
+            continue
+        if not out or out[-1] != mapped:
+            out.append(mapped)
+    return "".join(out)
+
+
+def _lcs_length(seq_a: str, seq_b: str) -> int:
+    if not seq_a or not seq_b:
+        return 0
+    dp = [0] * (len(seq_b) + 1)
+    for ch_a in seq_a:
+        prev = 0
+        for idx, ch_b in enumerate(seq_b):
+            cur = dp[idx + 1]
+            if ch_a == ch_b:
+                dp[idx + 1] = prev + 1
+            else:
+                dp[idx + 1] = max(dp[idx + 1], dp[idx])
+            prev = cur
+    return dp[-1]
+
+
+def _phonetic_similarity(text_a: str, text_b: str) -> float:
+    skel_a = _consonant_skeleton(text_a)
+    skel_b = _consonant_skeleton(text_b)
+    if not skel_a or not skel_b:
+        return 0.0
+    return (2.0 * _lcs_length(skel_a, skel_b)) / (len(skel_a) + len(skel_b))
+
+
+def _latin_word_set(words: list[tuple[float, float, str, float | None]]) -> set[str]:
+    result: set[str] = set()
+    for _, _, word_text, _ in words:
+        clean = _EDGE_PUNCT_RE.sub("", word_text).lower()
+        if clean and _LATIN_RE.search(clean) and not _DEVANAGARI_RE.search(clean):
+            result.add(clean)
+    return result
+
+
+def _group_vad_speech_chunks(
+    speech_chunks: list[dict],
+    sample_rate: int = TARGET_SAMPLE_RATE,
+    min_pause_sec: float = 0.5,
+    min_group_sec: float = 0.65,
+    max_groups: int = 3,
+) -> list[list[dict]]:
+    """Group VAD chunks separated by genuine pauses while capping total encoder calls."""
+    if len(speech_chunks) <= 1:
+        return [speech_chunks] if speech_chunks else []
+
+    groups: list[list[dict]] = []
+    for chunk in speech_chunks:
+        if not groups or (chunk["start"] - groups[-1][-1]["end"]) / float(sample_rate) >= min_pause_sec:
+            groups.append([chunk])
+        else:
+            groups[-1].append(chunk)
+
+    def _group_speech_sec(group: list[dict]) -> float:
+        return sum(max(0, c["end"] - c["start"]) for c in group) / float(sample_rate)
+
+    # Merge tiny sub-clips into their closest neighbor so brief utterances keep context
+    while len(groups) > 1:
+        tiny_idx = next(
+            (idx for idx, grp in enumerate(groups) if _group_speech_sec(grp) < min_group_sec),
+            None,
+        )
+        if tiny_idx is None:
+            break
+        if tiny_idx == 0:
+            groups[0].extend(groups[1])
+            groups.pop(1)
+        elif tiny_idx == len(groups) - 1:
+            groups[-2].extend(groups[-1])
+            groups.pop()
+        else:
+            left_gap = groups[tiny_idx][0]["start"] - groups[tiny_idx - 1][-1]["end"]
+            right_gap = groups[tiny_idx + 1][0]["start"] - groups[tiny_idx][-1]["end"]
+            if left_gap <= right_gap:
+                groups[tiny_idx - 1].extend(groups[tiny_idx])
+                groups.pop(tiny_idx)
+            else:
+                groups[tiny_idx].extend(groups[tiny_idx + 1])
+                groups.pop(tiny_idx + 1)
+
+    while len(groups) > max_groups:
+        min_gap_idx = min(
+            range(len(groups) - 1),
+            key=lambda idx: groups[idx + 1][0]["start"] - groups[idx][-1]["end"],
+        )
+        groups[min_gap_idx].extend(groups[min_gap_idx + 1])
+        groups.pop(min_gap_idx + 1)
+
+    return groups
+
+
+def _fuse_hinglish_with_hi_base(
+    hindi_words: list[tuple[float, float, str, float | None]],
+    english_words: list[tuple[float, float, str, float | None]],
+) -> tuple[list[tuple[float, float, str, float | None]], bool]:
+    """Keep Hindi-decoded Devanagari and Latin words, replacing Devanagari
+    transliterations of spoken English words only when the English candidate
+    matches phonetically with high confidence.
+
+    Phonetic consonant-skeleton matching prevents replacing genuine Hindi
+    phrases with English translations (e.g. 'आज' -> 'Today').
+    """
+    if not hindi_words or not english_words:
+        return hindi_words, False
+
+    output: list[tuple[float, float, str, float | None]] = []
+    used_en: set[int] = set()
+    changed = False
+    idx = 0
+    total = len(hindi_words)
+
+    while idx < total:
+        word = hindi_words[idx]
+        if not _DEVANAGARI_RE.search(word[2]):
+            output.append(word)
+            idx += 1
+            continue
+
+        run_end_idx = idx
+        while run_end_idx < total and _DEVANAGARI_RE.search(hindi_words[run_end_idx][2]):
+            run_end_idx += 1
+
+        cursor = idx
+        while cursor < run_end_idx:
+            replaced = False
+            max_span = min(6, run_end_idx - cursor)
+            for span_len in range(max_span, 0, -1):
+                sub_hi = hindi_words[cursor : cursor + span_len]
+                sub_start, sub_end = sub_hi[0][0], sub_hi[-1][1]
+                matching_en: list[tuple[int, tuple[float, float, str, float | None]]] = []
+                for en_idx, ew in enumerate(english_words):
+                    if en_idx in used_en:
+                        continue
+                    ov = min(ew[1], sub_end) - max(ew[0], sub_start)
+                    en_dur = max(0.05, ew[1] - ew[0])
+                    hi_dur = max(0.05, sub_end - sub_start)
+                    if ov > 0.0 and (ov / en_dur >= 0.55 or ov / hi_dur >= 0.55):
+                        matching_en.append((en_idx, ew))
+                if not matching_en:
+                    continue
+
+                hi_str = " ".join(x[2] for x in sub_hi)
+                en_str = " ".join(ew[2] for _, ew in matching_en)
+                hi_probs = [float(x[3]) for x in sub_hi if x[3] is not None]
+                en_probs = [float(ew[3]) for _, ew in matching_en if ew[3] is not None]
+                if not en_probs:
+                    continue
+                en_norm_tokens = [
+                    _EDGE_PUNCT_RE.sub("", ew[2].strip()).lower()
+                    for _, ew in matching_en
+                ]
+                if any(tok in _ROMAN_HINDI_WORDS for tok in en_norm_tokens if tok):
+                    continue
+                hi_avg = sum(hi_probs) / len(hi_probs) if hi_probs else 0.0
+                en_avg = sum(en_probs) / len(en_probs)
+                sim = _phonetic_similarity(hi_str, en_str)
+                first_sim = _phonetic_similarity(sub_hi[0][2], matching_en[0][1][2])
+                last_sim = _phonetic_similarity(sub_hi[-1][2], matching_en[-1][1][2])
+                boundary_min = 0.42 if span_len >= 2 else 0.35
+                has_mixed_token = any(_LATIN_RE.search(x[2]) for x in sub_hi)
+                en_skel_len = len(_consonant_skeleton(en_str))
+
+                if first_sim >= boundary_min and last_sim >= boundary_min and en_avg >= 0.68:
+                    is_mixed_subword = has_mixed_token and sim >= 0.45
+                    is_translit_phrase = (
+                        hi_avg < 0.55
+                        and sim >= 0.52
+                        and (len(matching_en) >= 2 or en_skel_len >= 4)
+                    ) or (
+                        len(matching_en) >= 3
+                        and en_skel_len >= 12
+                        and en_avg >= 0.78
+                        and hi_avg < 0.72
+                        and sim >= 0.45
+                    )
+                    is_crisp_tech_term = sim >= 0.72 and en_avg >= 0.78 and en_skel_len >= 5
+                    if is_mixed_subword or is_translit_phrase or is_crisp_tech_term:
+                        for en_idx, ew in matching_en:
+                            used_en.add(en_idx)
+                            output.append(ew)
+                        cursor += span_len
+                        replaced = True
+                        changed = True
+                        break
+            if not replaced:
+                output.append(hindi_words[cursor])
+                cursor += 1
+        idx = run_end_idx
+
+    return (output, True) if changed else (hindi_words, False)
+
+
 def _merge_mixed_hypothesis_words(
     primary_words: list[tuple[float, float, str, float | None]],
     hindi_words: list[tuple[float, float, str, float | None]],
 ) -> tuple[list[tuple[float, float, str, float | None]], bool]:
     """Keep English-decoded words, replacing aligned Latin transliterations only
-    when the Hindi-constrained hypothesis supplies a Devanagari word with at
-    least as high a reported word probability.
+    when the Hindi-constrained hypothesis supplies a Devanagari word with strong
+    evidence or phonetic/script alignment.
 
     The language-constrained pass is a candidate, never a whole-window result:
     only timestamp-aligned Devanagari words can replace primary output. This
@@ -186,13 +433,16 @@ def _merge_mixed_hypothesis_words(
         primary_probability = sum(
             float(probability) for probability in primary_probabilities if probability is not None
         ) / len(primary_probabilities)
+        primary_span_text = " ".join(primary_words[idx][2] for idx in overlaps)
+        phonetic_match = _phonetic_similarity(primary_span_text, text)
         # Word probabilities from separate language-constrained decodes are
-        # not calibrated against one another. A strong Devanagari candidate
-        # should recover an English transliteration even when the English
-        # decoder is overconfident; weaker script guesses remain untouched.
+        # not calibrated against one another. A strong Devanagari candidate or
+        # a Devanagari word matching a Romanized Hindi transliteration should
+        # recover Hindi without overwriting high-confidence English words.
         if (
             hindi_probability >= primary_probability
             or hindi_probability >= HINDI_WORD_MIN_CONFIDENCE
+            or (phonetic_match >= 0.60 and hindi_probability >= 0.42 and primary_probability < 0.85)
         ):
             removed_primary.update(overlaps)
             replacements.append(hindi_word)
@@ -380,12 +630,13 @@ class SpeechEngine:
         self._infer_lock = threading.Lock()
         self._executor_lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
+        self._non_hindi_suppress_cache: dict[int, list[int]] = {}
 
     def get_executor(self) -> ThreadPoolExecutor:
         with self._executor_lock:
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(
-                    max_workers=2,
+                    max_workers=3,
                     thread_name_prefix="whisper-worker",
                 )
             return self._executor
@@ -428,6 +679,655 @@ class SpeechEngine:
         """Eagerly load the Whisper model during startup."""
         self.get_model()
 
+    def _supports_encoder_reuse(self, model: object) -> bool:
+        inner = getattr(model, "model", None)
+        return (
+            hasattr(model, "encode")
+            and hasattr(model, "feature_extractor")
+            and hasattr(model, "generate_segments")
+            and hasattr(model, "hf_tokenizer")
+            and inner is not None
+            and callable(getattr(inner, "detect_language", None))
+        )
+
+    def _get_non_hindi_suppress_tokens(self, model: WhisperModel) -> list[int]:
+        model_key = id(model)
+        cached = self._non_hindi_suppress_cache.get(model_key)
+        if cached is not None:
+            return cached
+        tok = model.hf_tokenizer
+        bad: list[int] = []
+        for tid in range(tok.get_vocab_size()):
+            piece = tok.decode([tid])
+            if any(
+                "\u0600" <= ch <= "\u06FF"
+                or "\u0750" <= ch <= "\u077F"
+                or "\u08A0" <= ch <= "\u08FF"
+                or "\uFB50" <= ch <= "\uFDFF"
+                or "\uFE70" <= ch <= "\uFEFF"
+                or "\uAC00" <= ch <= "\uD7AF"
+                or "\u4E00" <= ch <= "\u9FFF"
+                or "\u0980" <= ch <= "\u0DFF"
+                for ch in piece
+            ):
+                bad.append(tid)
+        self._non_hindi_suppress_cache[model_key] = bad
+        return bad
+
+    def _decode_with_encoder(
+        self,
+        model: WhisperModel,
+        encoder_output,
+        features: np.ndarray,
+        decode_lang: str,
+        initial_prompt: str | None,
+        suppress_ids: list[int],
+        beam_size: int,
+        allow_vad_fallback: bool,
+        collect_words: bool,
+        max_dur: float,
+    ) -> tuple[list, list[tuple[float, float, str, float | None]], float]:
+        tokenizer = Tokenizer(
+            model.hf_tokenizer,
+            model.model.is_multilingual,
+            task="transcribe",
+            language=decode_lang,
+        )
+        options = TranscriptionOptions(
+            beam_size=beam_size,
+            best_of=1,
+            patience=1.0,
+            length_penalty=1.0,
+            repetition_penalty=1.05,
+            no_repeat_ngram_size=4,
+            log_prob_threshold=-1.5,
+            no_speech_threshold=0.6,
+            compression_ratio_threshold=2.4,
+            condition_on_previous_text=False,
+            prompt_reset_on_temperature=0.5,
+            temperatures=[0.0, 0.2] if allow_vad_fallback else [0.0],
+            initial_prompt=initial_prompt,
+            prefix=None,
+            suppress_blank=True,
+            suppress_tokens=get_suppressed_tokens(tokenizer, suppress_ids),
+            without_timestamps=False,
+            max_initial_timestamp=1.0,
+            word_timestamps=collect_words,
+            prepend_punctuations="\"'“¿([{-",
+            append_punctuations="\"'.。,，!！?？:：”)]}、",
+            multilingual=False,
+            max_new_tokens=None,
+            clip_timestamps="0",
+            hallucination_silence_threshold=None,
+            hotwords=None,
+        )
+        content_frames = max(0, features.shape[-1] - 1)
+        feat_extractor = getattr(model, "feature_extractor", None)
+        nb_max_frames = getattr(feat_extractor, "nb_max_frames", 3000)
+        time_per_frame = getattr(feat_extractor, "time_per_frame", 0.01)
+        content_duration = float(content_frames * time_per_frame)
+
+        raw_segments: list = []
+        handled_single_window = False
+        if 0 < content_frames <= nb_max_frames and hasattr(
+            model, "generate_with_fallback"
+        ):
+            initial_tokens: list[int] = []
+            if options.initial_prompt is not None:
+                if isinstance(options.initial_prompt, str):
+                    initial_tokens = tokenizer.encode(
+                        " " + options.initial_prompt.strip()
+                    )
+                else:
+                    initial_tokens = list(options.initial_prompt)
+            prompt = model.get_prompt(
+                tokenizer,
+                initial_tokens,
+                without_timestamps=options.without_timestamps,
+                prefix=options.prefix,
+                hotwords=options.hotwords,
+            )
+            (
+                result,
+                avg_logprob_single,
+                temperature,
+                compression_ratio,
+            ) = model.generate_with_fallback(
+                encoder_output, prompt, tokenizer, options
+            )
+
+            should_skip = False
+            if options.no_speech_threshold is not None:
+                should_skip = result.no_speech_prob > options.no_speech_threshold
+                if (
+                    options.log_prob_threshold is not None
+                    and avg_logprob_single > options.log_prob_threshold
+                ):
+                    should_skip = False
+
+            if should_skip:
+                handled_single_window = True
+            else:
+                tokens = list(result.sequences_ids[0])
+                current_segments, seek_after_split, single_ts_end = (
+                    model._split_segments_by_timestamps(
+                        tokenizer=tokenizer,
+                        tokens=tokens,
+                        time_offset=0.0,
+                        segment_size=content_frames,
+                        segment_duration=content_duration,
+                        seek=0,
+                    )
+                )
+                # Only fall back to full multi-seek generate_segments when Whisper genuinely
+                # stopped midway through a long clip with >1.8s still unfinished after a split.
+                unfinished_mid_window = (
+                    not single_ts_end
+                    and seek_after_split < content_frames
+                    and (content_frames - seek_after_split) > 180
+                    and len(current_segments) > 0
+                )
+                if not unfinished_mid_window:
+                    handled_single_window = True
+                    # Preserve short final tokens if _split_segments_by_timestamps left a dangling
+                    # segment after consecutive timestamps within the last <=1.8s of audio.
+                    if (
+                        not single_ts_end
+                        and current_segments
+                        and seek_after_split < content_frames
+                        and tokens
+                    ):
+                        last_ts_idx = max(
+                            (
+                                i
+                                for i in range(len(tokens) - 1, -1, -1)
+                                if i > 0
+                                and tokens[i] >= tokenizer.timestamp_begin
+                                and tokens[i - 1] >= tokenizer.timestamp_begin
+                            ),
+                            default=-1,
+                        )
+                        if 0 <= last_ts_idx < len(tokens) - 1:
+                            tail_tokens = tokens[last_ts_idx:]
+                            start_ts = tail_tokens[0] - tokenizer.timestamp_begin
+                            start_t = start_ts * model.time_precision
+                            if content_duration > start_t and tokenizer.decode(
+                                tail_tokens
+                            ).strip():
+                                current_segments.append(
+                                    dict(
+                                        seek=0,
+                                        start=start_t,
+                                        end=content_duration,
+                                        tokens=tail_tokens,
+                                    )
+                                )
+
+                    if collect_words and current_segments:
+                        model.add_word_timestamps(
+                            [current_segments],
+                            tokenizer,
+                            encoder_output,
+                            content_frames,
+                            options.prepend_punctuations,
+                            options.append_punctuations,
+                            last_speech_timestamp=0.0,
+                        )
+                    for idx, segment in enumerate(current_segments, start=1):
+                        seg_text = tokenizer.decode(segment["tokens"])
+                        if segment["start"] == segment["end"] or not seg_text.strip():
+                            continue
+                        words = segment.get("words") if collect_words else None
+                        raw_segments.append(
+                            Segment(
+                                id=idx,
+                                seek=0,
+                                start=segment["start"],
+                                end=segment["end"],
+                                text=seg_text,
+                                tokens=segment["tokens"],
+                                avg_logprob=avg_logprob_single,
+                                compression_ratio=compression_ratio,
+                                no_speech_prob=result.no_speech_prob,
+                                words=(
+                                    [Word(**w) for w in words]
+                                    if words is not None
+                                    else None
+                                ),
+                                temperature=temperature,
+                            )
+                        )
+
+        if not handled_single_window:
+            raw_segments = list(
+                model.generate_segments(
+                    features,
+                    tokenizer,
+                    options,
+                    False,
+                    encoder_output=encoder_output,
+                )
+            )
+        avg_lp = (
+            sum(float(getattr(seg, "avg_logprob", 0.0)) for seg in raw_segments) / len(raw_segments)
+            if raw_segments
+            else 0.0
+        )
+        raw_words: list[tuple[float, float, str, float | None]] = []
+        if collect_words:
+            for seg in raw_segments:
+                for w in getattr(seg, "words", None) or []:
+                    w_txt = (getattr(w, "word", "") or "").strip()
+                    if not w_txt:
+                        continue
+                    w_start = float(w.start)
+                    w_end = float(w.end)
+                    if w_start > max_dur + 0.35:
+                        continue
+                    if w_end - w_start > 5.0 and w_end > max_dur + 1.0:
+                        continue
+                    prob = getattr(w, "probability", None)
+                    raw_words.append(
+                        (
+                            max(0.0, w_start),
+                            max(0.0, min(w_end, max_dur + 0.25)),
+                            w_txt,
+                            float(prob) if prob is not None else None,
+                        )
+                    )
+        return raw_segments, raw_words, avg_lp
+
+    def _run_encoder_group(
+        self,
+        model: WhisperModel,
+        group_audio: np.ndarray,
+        group_chunks: list[dict] | None,
+        original_duration: float,
+        lang_arg: str | None,
+        prompt_arg: str | None,
+        initial_prompt: str | None,
+        beam_size: int,
+        allow_vad_fallback: bool,
+        session_prior_lang: str | None,
+        use_word_timestamps: bool,
+    ) -> tuple[
+        list[tuple[float, float, str]],
+        str,
+        float,
+        list[tuple[float, float, str]],
+        bool,
+    ]:
+        group_dur = round(float(group_audio.size) / float(TARGET_SAMPLE_RATE), 2)
+        features = model.feature_extractor(group_audio)
+        encode_started = time.perf_counter()
+        encoder_output = model.encode(pad_or_trim(features))
+        encode_ms = (time.perf_counter() - encode_started) * 1000.0
+
+        decode_lang = lang_arg
+        resolved_lang_override: str | None = None
+        resolved_prob_override: float | None = None
+        resolved_confident_override = False
+        is_mixed_window = False
+        is_final_recovery = False
+        prob_map: dict[str, float] = {}
+        en_prob = 0.0
+        hi_cluster_prob = 0.0
+        raw_lang_normalized = "unknown"
+        raw_prob = 0.0
+
+        if lang_arg is None:
+            detect_started = time.perf_counter()
+            results = model.model.detect_language(encoder_output)[0]
+            all_probs = [(token[2:-2], float(p)) for (token, p) in results]
+            raw_lang, raw_prob = all_probs[0]
+            detect_ms = (time.perf_counter() - detect_started) * 1000.0
+            logger.info(
+                "Whisper encoder + language detection finished: audio_dur=%.2fs encode_ms=%.1f detect_ms=%.1f top=%s (%.2f)",
+                group_dur,
+                encode_ms,
+                detect_ms,
+                raw_lang,
+                raw_prob,
+            )
+            for code, p in all_probs:
+                norm_code = (code or "").strip().lower()
+                if norm_code:
+                    prob_map[norm_code] = float(p or 0.0)
+            en_prob = prob_map.get("en", 0.0)
+            hi_cluster_prob = _hindi_probability_cluster(
+                (raw_lang or "").strip().lower(),
+                prob_map,
+            )
+            raw_lang_normalized = (raw_lang or "").strip().lower()
+            has_bilingual_support = _has_hindi_english_probability_support(
+                en_prob,
+                hi_cluster_prob,
+            )
+            is_mixed_window = has_bilingual_support and (
+                raw_lang_normalized in PRIMARY_LANGUAGES or en_prob >= 0.28
+            )
+            resolved_lang, resolved_prob, resolved_confident = resolve_auto_language(
+                top_lang=raw_lang,
+                top_prob=raw_prob,
+                all_language_probs=all_probs,
+                audio_duration_sec=group_dur,
+                session_prior_lang=None if is_mixed_window else session_prior_lang,
+            )
+            if (
+                resolved_lang == "hi"
+                and not resolved_confident
+                and session_prior_lang != "hi"
+                and prob_map.get("hi", 0.0) < PRIMARY_MIN_CONFIDENCE
+            ):
+                resolved_lang = "unknown"
+            if (
+                resolved_lang in PRIMARY_LANGUAGES
+                and not resolved_confident
+                and session_prior_lang != resolved_lang
+                and prob_map.get(resolved_lang, resolved_prob) < PRIMARY_MIN_CONFIDENCE
+            ):
+                resolved_lang = "unknown"
+
+            if resolved_lang != "unknown":
+                decode_lang = resolved_lang
+                resolved_lang_override = resolved_lang
+                resolved_prob_override = resolved_prob
+                resolved_confident_override = resolved_confident
+                if is_mixed_window:
+                    decode_lang = "hi" if hi_cluster_prob > en_prob else "en"
+            else:
+                if not allow_vad_fallback and not is_mixed_window:
+                    logger.info(
+                        "Deferring unresolved auto window (dur=%.2fs raw_lang=%s prob=%.2f).",
+                        group_dur,
+                        raw_lang,
+                        float(raw_prob or 0.0),
+                    )
+                    return [], "unknown", 0.0, [], True
+                decode_lang = "en" if is_mixed_window else (
+                    raw_lang_normalized if raw_lang_normalized in model.supported_languages else "en"
+                )
+                resolved_lang_override = "unknown"
+                resolved_prob_override = 0.0
+                if not is_mixed_window:
+                    is_final_recovery = True
+        else:
+            logger.info(
+                "Whisper encoder finished: language=%s audio_dur=%.2fs encode_ms=%.1f",
+                lang_arg,
+                group_dur,
+                encode_ms,
+            )
+
+        non_hi_suppress = self._get_non_hindi_suppress_tokens(model)
+        base_suppress = [-1]
+
+        def _restore_and_collect(raw_segs, collect_w: bool):
+            if group_chunks:
+                restored_iter = restore_speech_timestamps(
+                    (
+                        SimpleNamespace(
+                            start=seg.start,
+                            end=seg.end,
+                            text=seg.text,
+                            words=[SimpleNamespace(start=w.start, end=w.end, word=w.word, probability=w.probability) for w in (seg.words or [])]
+                            if getattr(seg, "words", None)
+                            else None,
+                        )
+                        for seg in raw_segs
+                    ),
+                    group_chunks,
+                    TARGET_SAMPLE_RATE,
+                )
+                segs_list = list(restored_iter)
+            else:
+                segs_list = raw_segs
+
+            out_segs: list[tuple[float, float, str]] = []
+            out_words: list[tuple[float, float, str, float | None]] = []
+            for seg in segs_list:
+                txt = (getattr(seg, "text", "") or "").strip()
+                if not txt:
+                    continue
+                s_start = max(0.0, min(original_duration, float(seg.start)))
+                s_end = max(s_start, min(original_duration, float(seg.end)))
+                out_segs.append((s_start, s_end, txt))
+                if collect_w:
+                    for w in getattr(seg, "words", None) or []:
+                        w_txt = (getattr(w, "word", "") or "").strip()
+                        if not w_txt:
+                            continue
+                        w_start = float(w.start)
+                        w_end = float(w.end)
+                        if w_start > original_duration + 0.35:
+                            continue
+                        if w_end - w_start > 5.0 and w_end > original_duration + 1.0:
+                            continue
+                        prob = getattr(w, "probability", None)
+                        out_words.append(
+                            (
+                                max(0.0, min(original_duration, w_start)),
+                                max(0.0, min(original_duration, w_end)),
+                                w_txt,
+                                float(prob) if prob is not None else None,
+                            )
+                        )
+            return out_segs, out_words
+
+        def _hindi_prompt() -> str:
+            # Always keep the well-formed script anchor instead of recycling potentially
+            # noisy interim transcript text, which can cause repetitive decoding loops.
+            return _HINDI_SCRIPT_ANCHOR
+
+        # Use greedy beam_size=1 on compact Whisper models (tiny/base) to halve
+        # decoder latency and avoid beam-search Romanized/translated drift.
+        effective_beam = 1 if settings.WHISPER_MODEL_SIZE in {"tiny", "base"} else beam_size
+        collect_w = use_word_timestamps or is_mixed_window or (
+            allow_vad_fallback and decode_lang == "hi"
+        )
+
+        if decode_lang == "hi" and not is_mixed_window:
+            hi_prompt = _hindi_prompt() if (
+                lang_arg == "hi"
+                or (
+                    not is_final_recovery
+                    and resolved_confident_override
+                    and float(resolved_prob_override or 0.0) >= HINDI_ANCHOR_MIN_CONFIDENCE
+                )
+                or prob_map.get("hi", 0.0) >= PRIMARY_MIN_CONFIDENCE
+            ) else _HINDI_SCRIPT_ANCHOR
+
+            dec_started = time.perf_counter()
+            raw_hi_segs, _, hi_avg_lp = self._decode_with_encoder(
+                model=model,
+                encoder_output=encoder_output,
+                features=features,
+                decode_lang="hi",
+                initial_prompt=hi_prompt,
+                suppress_ids=base_suppress + non_hi_suppress,
+                beam_size=effective_beam,
+                allow_vad_fallback=allow_vad_fallback,
+                collect_words=collect_w,
+                max_dur=group_dur,
+            )
+            collected, hi_words = _restore_and_collect(raw_hi_segs, collect_w)
+            logger.info(
+                "Whisper primary decode finished: language=hi audio_dur=%.2fs segments=%d elapsed_ms=%.1f",
+                group_dur,
+                len(collected),
+                (time.perf_counter() - dec_started) * 1000.0,
+            )
+            collected_words = [w[:3] for w in hi_words] if use_word_timestamps else []
+
+            hi_text = " ".join(s[2] for s in collected)
+            hi_probs = [float(w[3]) for w in hi_words if w[3] is not None]
+            hi_avg_prob = sum(hi_probs) / len(hi_probs) if hi_probs else 1.0
+            has_mixed_subword = any(_DEVANAGARI_RE.search(w[2]) and _LATIN_RE.search(w[2]) for w in hi_words)
+            needs_en_rescue = (
+                allow_vad_fallback
+                and bool(hi_words)
+                and (
+                    bool(_LATIN_RE.search(hi_text))
+                    or has_mixed_subword
+                    or en_prob >= 0.004
+                    or hi_avg_prob < 0.50
+                )
+            )
+            if needs_en_rescue:
+                en_started = time.perf_counter()
+                raw_en_segs, _, _ = self._decode_with_encoder(
+                    model=model,
+                    encoder_output=encoder_output,
+                    features=features,
+                    decode_lang="en",
+                    initial_prompt=None,
+                    suppress_ids=base_suppress,
+                    beam_size=1,
+                    allow_vad_fallback=allow_vad_fallback,
+                    collect_words=True,
+                    max_dur=group_dur,
+                )
+                _, en_words = _restore_and_collect(raw_en_segs, True)
+                logger.info(
+                    "Whisper English candidate decode finished: audio_dur=%.2fs words=%d elapsed_ms=%.1f",
+                    group_dur,
+                    len(en_words),
+                    (time.perf_counter() - en_started) * 1000.0,
+                )
+                hi_lat = _latin_word_set(hi_words)
+                en_lat = _latin_word_set(en_words)
+                non_en_latin = [w for w in hi_lat if w not in en_lat and len(w) >= 2]
+                if (
+                    len(non_en_latin) >= 3
+                    or (not _DEVANAGARI_RE.search(hi_text) and raw_lang_normalized == "hi" and raw_prob >= 0.80)
+                ):
+                    pure_segs_raw, _, pure_avg_lp = self._decode_with_encoder(
+                        model=model,
+                        encoder_output=encoder_output,
+                        features=features,
+                        decode_lang="hi",
+                        initial_prompt=_PURE_HINDI_SCRIPT_ANCHOR,
+                        suppress_ids=base_suppress + non_hi_suppress,
+                        beam_size=1,
+                        allow_vad_fallback=allow_vad_fallback,
+                        collect_words=True,
+                        max_dur=group_dur,
+                    )
+                    pure_segs, pure_words = _restore_and_collect(pure_segs_raw, True)
+                    pure_txt = " ".join(s[2] for s in pure_segs)
+                    pure_unique = len({_EDGE_PUNCT_RE.sub("", w[2]).lower() for w in pure_words if w[2].strip()})
+                    if (
+                        _DEVANAGARI_RE.search(pure_txt)
+                        and len(_latin_word_set(pure_words)) < len(hi_lat)
+                        and len(pure_words) >= max(2, int(len(hi_words) * 0.65))
+                        and pure_unique >= max(2, int(len(pure_words) * 0.60))
+                        and pure_avg_lp >= hi_avg_lp - 0.15
+                        and _phonetic_similarity(hi_text, pure_txt) >= 0.45
+                    ):
+                        hi_words = pure_words
+                        collected = pure_segs
+
+                fused_words, changed = _fuse_hinglish_with_hi_base(hi_words, en_words)
+                if changed:
+                    collected = _segments_from_timed_words(fused_words)
+                    if use_word_timestamps:
+                        collected_words = [w[:3] for w in fused_words]
+
+        elif is_mixed_window:
+            en_started = time.perf_counter()
+            raw_en_segs, _, _ = self._decode_with_encoder(
+                model=model,
+                encoder_output=encoder_output,
+                features=features,
+                decode_lang="en",
+                initial_prompt=None,
+                suppress_ids=base_suppress,
+                beam_size=effective_beam,
+                allow_vad_fallback=allow_vad_fallback,
+                collect_words=True,
+                max_dur=group_dur,
+            )
+            en_segs, en_words = _restore_and_collect(raw_en_segs, True)
+            logger.info(
+                "Whisper primary decode finished: language=en audio_dur=%.2fs segments=%d elapsed_ms=%.1f",
+                group_dur,
+                len(en_segs),
+                (time.perf_counter() - en_started) * 1000.0,
+            )
+
+            hi_started = time.perf_counter()
+            raw_hi_segs, _, _ = self._decode_with_encoder(
+                model=model,
+                encoder_output=encoder_output,
+                features=features,
+                decode_lang="hi",
+                initial_prompt=_HINDI_SCRIPT_ANCHOR,
+                suppress_ids=base_suppress + non_hi_suppress,
+                beam_size=effective_beam,
+                allow_vad_fallback=allow_vad_fallback,
+                collect_words=True,
+                max_dur=group_dur,
+            )
+            hi_segs, hi_words = _restore_and_collect(raw_hi_segs, True)
+            logger.info(
+                "Whisper Hindi candidate decode finished: audio_dur=%.2fs words=%d elapsed_ms=%.1f",
+                group_dur,
+                len(hi_words),
+                (time.perf_counter() - hi_started) * 1000.0,
+            )
+
+            if hi_cluster_prob > en_prob and hi_words:
+                selected_words, _ = _fuse_hinglish_with_hi_base(hi_words, en_words)
+                collected = _segments_from_timed_words(selected_words) or hi_segs
+            elif en_words and hi_words:
+                selected_words, changed = _merge_mixed_hypothesis_words(en_words, hi_words)
+                collected = _segments_from_timed_words(selected_words) if changed else en_segs
+            else:
+                selected_words = en_words or hi_words
+                collected = en_segs or hi_segs
+            collected_words = [w[:3] for w in selected_words] if use_word_timestamps else []
+
+        else:
+            # Clear English or other non-Hindi language -> single fast decode on cached encoder
+            effective_prompt = prompt_arg if decode_lang == lang_arg else None
+            dec_started = time.perf_counter()
+            raw_segs, _, _ = self._decode_with_encoder(
+                model=model,
+                encoder_output=encoder_output,
+                features=features,
+                decode_lang=decode_lang or "en",
+                initial_prompt=effective_prompt,
+                suppress_ids=base_suppress,
+                beam_size=effective_beam,
+                allow_vad_fallback=allow_vad_fallback,
+                collect_words=use_word_timestamps,
+                max_dur=group_dur,
+            )
+            collected, primary_words = _restore_and_collect(raw_segs, use_word_timestamps)
+            logger.info(
+                "Whisper primary decode finished: language=%s audio_dur=%.2fs segments=%d elapsed_ms=%.1f",
+                decode_lang or "auto",
+                group_dur,
+                len(collected),
+                (time.perf_counter() - dec_started) * 1000.0,
+            )
+            collected_words = [w[:3] for w in primary_words] if use_word_timestamps else []
+
+        if lang_arg is not None:
+            lang = lang_arg
+            prob = 1.0
+        elif not collected:
+            lang = "unknown"
+            prob = 0.0
+        elif resolved_lang_override is not None:
+            lang = resolved_lang_override
+            prob = float(resolved_prob_override or 0.0)
+        else:
+            lang = decode_lang or "unknown"
+            prob = raw_prob
+
+        return collected, lang, prob, collected_words, False
+
     def transcribe_window(
         self,
         audio_pcm: np.ndarray,
@@ -442,9 +1342,8 @@ class SpeechEngine:
         Execute Faster-Whisper transcription on a 16kHz float32 PCM window.
         Strictly uses task='transcribe' (never translates) and vad_filter=True,
         retrying without VAD only when allow_vad_fallback is True (final pass).
-        Uses fast greedy decoding (beam_size=1) during live updates,
-        temperature=0.0, and confidence-validated language resolution in auto mode
-        without blindly decoding with rejected unsupported languages.
+        Reuses a single Whisper encoder output across language detection and
+        bilingual candidate decodes whenever possible.
         """
         if audio_pcm.size == 0 or is_audio_effectively_silent(audio_pcm):
             return [], "unknown", 0.0
@@ -466,6 +1365,7 @@ class SpeechEngine:
             "speech_pad_ms": 300,
         }
         has_native_detect = callable(getattr(model, "detect_language", None))
+        has_encoder_reuse = self._supports_encoder_reuse(model)
         use_word_timestamps = word_timestamps_out is not None
 
         def _run_transcribe(
@@ -555,6 +1455,121 @@ class SpeechEngine:
                     else vad_audio
                 )
 
+            if (
+                has_encoder_reuse
+                and (vad_audio_for_transcription is not None or not use_vad)
+            ):
+                max_samples = 30 * TARGET_SAMPLE_RATE
+                can_split_groups = (
+                    use_vad
+                    and speech_chunks
+                    and lang_arg is None
+                    and allow_vad_fallback
+                )
+                if can_split_groups:
+                    groups = _group_vad_speech_chunks(speech_chunks, TARGET_SAMPLE_RATE)
+                elif use_vad and speech_chunks:
+                    groups = [speech_chunks]
+                else:
+                    groups = []
+
+                groups_fit_window = bool(groups) and all(
+                    0 < sum(max(0, c["end"] - c["start"]) for c in grp) <= max_samples
+                    for grp in groups
+                )
+                if groups and len(groups) > 1 and groups_fit_window:
+                    all_segs: list[tuple[float, float, str]] = []
+                    all_words: list[tuple[float, float, str]] = []
+                    lang_votes: Counter[str] = Counter()
+                    best_prob = 0.0
+                    running_prior = session_prior_lang
+                    for grp in groups:
+                        grp_chunks, _ = collect_chunks(transcribe_audio, grp)
+                        grp_audio = (
+                            np.concatenate(grp_chunks, axis=0)
+                            if grp_chunks
+                            else np.empty(0, dtype=np.float32)
+                        )
+                        if grp_audio.size == 0:
+                            continue
+                        g_segs, g_lang, g_prob, g_words, g_skip = self._run_encoder_group(
+                            model=model,
+                            group_audio=grp_audio,
+                            group_chunks=grp,
+                            original_duration=original_duration,
+                            lang_arg=lang_arg,
+                            prompt_arg=prompt_arg,
+                            initial_prompt=initial_prompt,
+                            beam_size=beam_size,
+                            allow_vad_fallback=allow_vad_fallback,
+                            session_prior_lang=running_prior,
+                            use_word_timestamps=use_word_timestamps,
+                        )
+                        if not g_skip and g_segs:
+                            all_segs.extend(g_segs)
+                            all_words.extend(g_words)
+                            if g_lang not in ("unknown", "auto"):
+                                lang_votes[g_lang] += 1
+                                best_prob = max(best_prob, g_prob)
+                                if g_lang in PRIMARY_LANGUAGES and g_prob >= SESSION_PRIOR_MIN_CONFIDENCE:
+                                    running_prior = g_lang
+                    dur_after_vad_val = round(
+                        float(vad_audio_for_transcription.size) / float(TARGET_SAMPLE_RATE),
+                        2,
+                    ) if vad_audio_for_transcription is not None else original_duration
+                    combined_text = " ".join(s[2] for s in all_segs)
+                    if _has_mixed_script(combined_text) or ("hi" in lang_votes and "en" in lang_votes):
+                        final_lang = "hi-en"
+                    elif lang_votes:
+                        final_lang = lang_votes.most_common(1)[0][0]
+                    else:
+                        final_lang = "unknown"
+                    logger.info(
+                        "Whisper pass (vad=%s, groups=%d): audio_dur=%.2fs duration_after_vad=%.2fs segments=%d lang=%s (%.2f)",
+                        use_vad,
+                        len(groups),
+                        original_duration,
+                        dur_after_vad_val,
+                        len(all_segs),
+                        final_lang,
+                        best_prob,
+                    )
+                    return all_segs, final_lang, best_prob, dur_after_vad_val, all_words, False
+
+                single_audio = (
+                    vad_audio_for_transcription
+                    if vad_audio_for_transcription is not None
+                    else transcribe_audio
+                )
+                if 0 < single_audio.size <= max_samples:
+                    s_segs, s_lang, s_prob, s_words, s_skip = self._run_encoder_group(
+                        model=model,
+                        group_audio=single_audio,
+                        group_chunks=speech_chunks if use_vad else None,
+                        original_duration=original_duration,
+                        lang_arg=lang_arg,
+                        prompt_arg=prompt_arg,
+                        initial_prompt=initial_prompt,
+                        beam_size=beam_size,
+                        allow_vad_fallback=allow_vad_fallback,
+                        session_prior_lang=session_prior_lang,
+                        use_word_timestamps=use_word_timestamps,
+                    )
+                    dur_after_vad_val = round(
+                        float(single_audio.size) / float(TARGET_SAMPLE_RATE),
+                        2,
+                    )
+                    logger.info(
+                        "Whisper pass (vad=%s): audio_dur=%.2fs duration_after_vad=%.2fs segments=%d lang=%s (%.2f)",
+                        use_vad,
+                        original_duration,
+                        dur_after_vad_val,
+                        len(s_segs),
+                        s_lang,
+                        s_prob,
+                    )
+                    return s_segs, s_lang, s_prob, dur_after_vad_val, s_words, s_skip
+
             if lang_arg is None and has_native_detect:
                 detect_started = time.perf_counter()
                 raw_lang, raw_prob, all_probs = model.detect_language(
@@ -572,7 +1587,6 @@ class SpeechEngine:
                         if norm_code:
                             prob_map[norm_code] = float(p or 0.0)
                 en_prob = prob_map.get("en", 0.0)
-                hi_prob = prob_map.get("hi", 0.0)
                 hi_cluster_prob = _hindi_probability_cluster(
                     (raw_lang or "").strip().lower(),
                     prob_map,
@@ -744,11 +1758,6 @@ class SpeechEngine:
             collected_words = [word[:3] for word in primary_words] if use_word_timestamps else []
 
             if is_mixed_window and primary_words:
-                # Faster-Whisper picks one language token for each transcribe()
-                # call, even when language=None. Compare a Hindi candidate for
-                # this window, then keep only confident, time-aligned Devanagari
-                # words so an English decode cannot erase them or replace English
-                # technical terms wholesale.
                 hindi_kwargs = dict(kwargs)
                 hindi_kwargs["language"] = "hi"
                 hindi_kwargs["initial_prompt"] = _HINDI_SCRIPT_ANCHOR
@@ -792,8 +1801,6 @@ class SpeechEngine:
                     )
 
             if vad_audio_for_transcription is not None:
-                # This is the exact compressed speech buffer Faster-Whisper would
-                # build after its own VAD pass.
                 dur_after_vad_val = round(
                     float(vad_audio_for_transcription.size) / float(TARGET_SAMPLE_RATE),
                     2,
@@ -1283,21 +2290,41 @@ class StreamingTranscriptionSession:
         # Preserve prior stabilized segment(s) in their native script when a
         # cross-language switch occurs (e.g. English intro followed by Hindi)
         # so Whisper does not drop or phonetically transliterate the earlier segment.
+        # If the new hypothesis already has mixed script (e.g. "hi-en") or still
+        # starts with the previous script, do not treat it as an overwritten
+        # single-script translation or spawn a redundant second tail pass.
         if (
             self.language_hint == "auto"
             and self.prev_hypothesis_segments
-            and self.prev_hypothesis_lang not in ("unknown", "", hypothesis_lang)
+            and self.prev_hypothesis_lang not in ("unknown", "", "hi-en", hypothesis_lang)
             and hypothesis_lang not in ("unknown", "")
         ):
+            has_mixed = hypothesis_lang == "hi-en" or _has_mixed_script(hypothesis_text)
+            first_seg_text = abs_segments[0][2]
+            first_preserves_prev_script = has_mixed or (
+                (
+                    self.prev_hypothesis_lang == "en"
+                    and bool(_LATIN_RE.search(first_seg_text))
+                )
+                or (
+                    self.prev_hypothesis_lang == "hi"
+                    and bool(_DEVANAGARI_RE.search(first_seg_text))
+                )
+            )
             safe_switch_cutoff = total_sec - 1.5
             preserved: list[tuple[float, float, str]] = []
             for p_start, p_end, p_text in self.prev_hypothesis_segments:
                 if p_end <= safe_switch_cutoff:
-                    # Preserve if skipped in new pass OR overlaps an early segment that switched script
+                    # Preserve if skipped in new pass OR overlaps an early segment whose script was lost
                     overlaps_later_only = abs_segments[0][0] >= p_end - 0.3
-                    replaced_multi = len(abs_segments) >= 2 and abs_segments[0][1] <= p_end + 0.5
+                    replaced_multi = (
+                        not first_preserves_prev_script
+                        and len(abs_segments) >= 2
+                        and abs_segments[0][1] <= p_end + 0.5
+                    )
                     replaced_single_span = (
-                        len(abs_segments) == 1
+                        not first_preserves_prev_script
+                        and len(abs_segments) == 1
                         and abs_segments[0][0] < p_end - 0.3
                         and abs_segments[0][1] > p_end + 0.8
                         and len(p_text.split()) >= 2

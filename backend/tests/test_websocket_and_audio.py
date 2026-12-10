@@ -2564,3 +2564,316 @@ def test_hindi_continuity_and_single_span_hinglish_switch() -> None:
         "session_prior_lang": None,
     }
 
+
+def test_finalization_skips_duplicate_tail_pass_when_mixed_script_already_fused():
+    class MixedFusedEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe_window(
+            self,
+            audio_pcm,
+            language_hint=None,
+            initial_prompt=None,
+            beam_size=1,
+            allow_vad_fallback=False,
+            session_prior_lang=None,
+        ):
+            self.calls += 1
+            if not allow_vad_fallback:
+                return [(0.0, 2.8, "Today we are checking")], "en", 0.90
+            return [
+                (0.0, 6.9, "आज हम live server logs check कर रहे हैं")
+            ], "hi-en", 0.94
+
+    engine = MixedFusedEngine()
+    sess = StreamingTranscriptionSession(language_hint="auto", engine=engine)  # type: ignore[arg-type]
+    sess._pcm = np.ones(int(3.2 * 16000), dtype=np.float32) * 0.05
+    u1 = sess.process_window(force=True, is_final=False)
+    assert u1 is not None and u1.interim_text == "Today we are checking"
+
+    sess._pcm = np.ones(int(7.1 * 16000), dtype=np.float32) * 0.05
+    u_fin = sess.process_window(force=True, is_final=True)
+    assert u_fin is not None
+    assert u_fin.is_final is True
+    assert u_fin.full_text == "आज हम live server logs check कर रहे हैं"
+    assert u_fin.language == "hi-en"
+    # Critical regression check: 1 interim pass + 1 final pass ONLY (never a 2nd tail pass)
+    assert engine.calls == 2
+
+
+def test_hinglish_fusion_protects_hindi_and_english_terms_without_translating():
+    from app.services.speech_service import (
+        _fuse_hinglish_with_hi_base,
+        _group_vad_speech_chunks,
+    )
+
+    # 1. Hindi speech vs English translation candidate -> NEVER translate Hindi into English
+    hi_sentence = [
+        (0.0, 0.4, "आज", 0.55),
+        (0.4, 0.7, "हम", 0.60),
+        (0.7, 1.1, "नए", 0.50),
+        (1.1, 1.7, "सिस्टम", 0.52),
+        (1.7, 2.0, "की", 0.65),
+        (2.0, 2.5, "जांच", 0.48),
+        (2.5, 3.0, "कर", 0.62),
+        (3.0, 3.4, "रहे", 0.58),
+        (3.4, 3.8, "हैं", 0.64),
+    ]
+    en_translation = [
+        (0.0, 0.5, "Today", 0.92),
+        (0.5, 0.8, "we", 0.95),
+        (0.8, 1.2, "are", 0.94),
+        (1.2, 1.8, "checking", 0.90),
+        (1.8, 2.4, "new", 0.93),
+        (2.4, 3.2, "system", 0.91),
+    ]
+    fused_1, changed_1 = _fuse_hinglish_with_hi_base(hi_sentence, en_translation)
+    text_1 = " ".join(w[2] for w in fused_1)
+    assert "Today" not in text_1
+    assert "आज" in text_1 and "जांच" in text_1
+
+    # 2. Romanized-Hindi English candidate must NEVER overwrite Devanagari Hindi
+    hi_short = [
+        (0.0, 0.6, "कृपया", 0.48),
+        (0.6, 1.2, "अपनी", 0.45),
+        (1.2, 1.8, "रिपोर्ट", 0.46),
+        (1.8, 2.2, "अभी", 0.44),
+        (2.2, 2.6, "सेव", 0.49),
+        (2.6, 3.0, "करें", 0.52),
+    ]
+    en_romanized = [
+        (0.0, 0.6, "Kripya", 0.82),
+        (0.6, 1.2, "apni", 0.85),
+        (1.2, 1.8, "report", 0.88),
+        (1.8, 2.2, "abhi", 0.80),
+        (2.2, 2.6, "save", 0.87),
+        (2.6, 3.0, "kare", 0.79),
+    ]
+    fused_2, _ = _fuse_hinglish_with_hi_base(hi_short, en_romanized)
+    text_2 = " ".join(w[2] for w in fused_2)
+    assert "Kripya" not in text_2
+    assert "apni" not in text_2
+    assert "abhi" not in text_2
+    assert "करें" in text_2
+
+    # 3. Phonetic Devanagari transliteration of English technical phrase IS recovered cleanly
+    hi_translit = [
+        (0.0, 0.4, "आज", 0.70),
+        (0.4, 0.8, "हम", 0.72),
+        (0.8, 1.4, "लाइव", 0.40),
+        (1.4, 2.3, "ट्रांसक्रिप्शन", 0.35),
+        (2.3, 3.1, "एप्लिकेशन", 0.38),
+        (3.1, 3.6, "टेस्ट", 0.45),
+        (3.6, 4.0, "कर", 0.75),
+        (4.0, 4.5, "रहे", 0.74),
+        (4.5, 4.9, "हैं", 0.78),
+    ]
+    en_tech = [
+        (0.0, 0.6, "Today", 0.85),
+        (0.8, 1.4, "live", 0.92),
+        (1.4, 2.3, "transcription", 0.91),
+        (2.3, 3.1, "application", 0.90),
+        (3.1, 3.6, "test", 0.84),
+        (3.6, 4.5, "doing", 0.80),
+    ]
+    fused_3, changed_3 = _fuse_hinglish_with_hi_base(hi_translit, en_tech)
+    text_3 = " ".join(w[2] for w in fused_3)
+    assert changed_3 is True
+    assert "live transcription application" in text_3
+    assert "आज हम" in text_3 and "कर रहे हैं" in text_3
+
+    # 4. VAD pause grouping splits pauses >=0.5s while keeping fragments compact
+    groups = _group_vad_speech_chunks(
+        [
+            {"start": 0, "end": 32000},
+            {"start": 43000, "end": 78000},
+        ],
+        sample_rate=16000,
+        min_pause_sec=0.5,
+        min_group_sec=0.65,
+        max_groups=3,
+    )
+    assert len(groups) == 2
+
+
+def test_single_encoder_reuse_avoids_duplicate_encode_calls(monkeypatch):
+    from types import SimpleNamespace
+    from app.services import speech_service
+    from app.services.speech_service import SpeechEngine
+
+    encode_calls: list[int] = []
+    generate_calls: list[dict] = []
+
+    class DummyInnerModel:
+        is_multilingual = True
+
+        def detect_language(self, encoder_output):
+            return [[("<|hi|>", 0.70), ("<|en|>", 0.28)]]
+
+    class DummyTokenizer:
+        non_speech_tokens = []
+
+        def get_vocab_size(self):
+            return 2
+
+        def decode(self, tids):
+            return ["नमस्ते", "hello"][tids[0]]
+
+        def encode(self, text):
+            return [1]
+
+    class DummyEncoderReuseModel:
+        def __init__(self) -> None:
+            self.model = DummyInnerModel()
+            self.hf_tokenizer = DummyTokenizer()
+            self.feature_extractor = SimpleNamespace(nb_max_frames=3000, time_per_frame=0.01)
+
+        def detect_language(self, *args, **kwargs):
+            raise AssertionError("Should reuse encoder_output via model.model.detect_language")
+
+        def encode(self, features):
+            encode_calls.append(features.shape[-1])
+            return "SHARED_ENCODER_VIEW"
+
+        def generate_segments(self, features, tokenizer, options, log_progress=False, encoder_output=None):
+            generate_calls.append(
+                {
+                    "lang": tokenizer.language_code,
+                    "encoder_output": encoder_output,
+                }
+            )
+            if tokenizer.language_code == "en":
+                words = [
+                    SimpleNamespace(start=0.0, end=0.9, word="Welcome", probability=0.93),
+                    SimpleNamespace(start=0.9, end=2.0, word="team", probability=0.91),
+                    SimpleNamespace(start=2.0, end=3.1, word="today", probability=0.60),
+                ]
+                return [SimpleNamespace(start=0.0, end=3.1, text="Welcome team today", words=words, avg_logprob=-0.2)]
+            words = [
+                SimpleNamespace(start=0.0, end=0.9, word="वेलकम", probability=0.45),
+                SimpleNamespace(start=0.9, end=2.0, word="टीम", probability=0.48),
+                SimpleNamespace(start=2.0, end=3.1, word="आज", probability=0.88),
+            ]
+            return [SimpleNamespace(start=0.0, end=3.1, text="वेलकम टीम आज", words=words, avg_logprob=-0.3)]
+
+    class DummyTokWrapper:
+        def __init__(self, _hf, _ml, task="transcribe", language="en"):
+            self.language_code = language
+            self.non_speech_tokens = []
+            self.timestamp_begin = 50364
+            self.eot = 50257
+
+    monkeypatch.setattr(speech_service, "Tokenizer", DummyTokWrapper)
+    monkeypatch.setattr(speech_service, "get_suppressed_tokens", lambda tok, ids: [])
+    monkeypatch.setattr(
+        speech_service,
+        "get_speech_timestamps",
+        lambda audio, opts: [{"start": 0, "end": len(audio)}],
+    )
+    monkeypatch.setattr(
+        speech_service,
+        "collect_chunks",
+        lambda audio, chunks: ([audio], [{"start": 0, "end": len(audio), "offset": 0}]),
+    )
+    monkeypatch.setattr(speech_service, "restore_speech_timestamps", lambda segs, _chunks, _sr: segs)
+
+    engine = SpeechEngine()
+    fake_model = DummyEncoderReuseModel()
+    engine._model = fake_model  # type: ignore[assignment]
+    # Mock feature_extractor.__call__ via subclass attribute
+    fake_model.feature_extractor = lambda audio: np.zeros((80, len(audio) // 160), dtype=np.float32)  # type: ignore[assignment]
+
+    pcm_4s = np.ones(int(4.0 * 16000), dtype=np.float32) * 0.05
+    segs, lang, _ = engine.transcribe_window(pcm_4s, language_hint="auto", beam_size=2, allow_vad_fallback=True)
+    # Exactly ONE encode call across detect_language + English + Hindi candidate decodes
+    assert len(encode_calls) == 1
+    assert len(generate_calls) == 2
+    assert all(c["encoder_output"] == "SHARED_ENCODER_VIEW" for c in generate_calls)
+    joined = " ".join(s[2] for s in segs)
+    assert "Welcome" in joined and "आज" in joined
+    assert lang in ("hi", "en", "hi-en")
+
+
+def test_websocket_stop_normalizes_invalid_hint_and_finalizes_short_tail_once(client: TestClient, monkeypatch):
+    import app.api.routes.ws as ws_module
+
+    headers, _ = register_and_get_headers(client, "ws_tail_norm@example.com")
+    me_res = client.get("/api/auth/me", headers=headers)
+    assert me_res.status_code == 200
+    token = headers["Authorization"].split(" ")[1]
+
+    final_calls: list[tuple[bool, float]] = []
+
+    def controlled_transcribe(
+        audio_pcm,
+        language_hint=None,
+        initial_prompt=None,
+        beam_size=1,
+        allow_vad_fallback=False,
+        session_prior_lang=None,
+    ):
+        dur = round(float(len(audio_pcm)) / 16000.0, 2)
+        if allow_vad_fallback:
+            final_calls.append((allow_vad_fallback, dur))
+        if language_hint == "hi":
+            return [(0.0, dur, "कृपया रिपोर्ट सेव करें")], "hi", 0.98
+        return [(0.0, dur, "Short recording tail preserved")], "en", 0.97
+
+    monkeypatch.setattr(ws_module.speech_engine, "transcribe_window", controlled_transcribe)
+    monkeypatch.setattr(
+        ws_module,
+        "StreamingTranscriptionSession",
+        lambda language_hint="auto", engine=ws_module.speech_engine: StreamingTranscriptionSession(
+            engine=engine, language_hint=language_hint
+        ),
+    )
+
+    audio_short = _build_webm_opus_bytes(duration_sec=1.2)
+    with client.websocket_connect("/api/ws/transcribe") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        ready_msg = ws.receive_json()
+        assert ready_msg["type"] == "ready"
+
+        # Invalid language code safely normalizes to 'auto' without throwing an error
+        ws.send_json({"type": "config", "language_hint": "xx-invalid"})
+        cfg_msg = ws.receive_json()
+        assert cfg_msg == {
+            "type": "status",
+            "status": "configured",
+            "language_hint": "auto",
+        }
+
+        ws.send_bytes(audio_short)
+        ws.send_json({"type": "stop"})
+        messages = []
+        while True:
+            msg = ws.receive_json()
+            messages.append(msg)
+            if msg.get("type") == "final":
+                break
+
+        final_msg = messages[-1]
+        assert final_msg["type"] == "final"
+        assert final_msg["is_final"] is True
+        assert final_msg["transcript"] == "Short recording tail preserved"
+        assert final_msg["full_text"] == "Short recording tail preserved"
+        assert final_msg["language"] == "en"
+        assert final_msg["detected_languages"] == ["en"]
+        assert len(final_msg["segments"]) == 1
+        assert len(final_calls) == 1
+
+    # Explicit Hindi selection over WebSocket preserves Hindi Devanagari
+    with client.websocket_connect("/api/ws/transcribe?language=hi") as ws:
+        ws.send_json({"type": "auth", "token": token})
+        ready_msg = ws.receive_json()
+        assert ready_msg["type"] == "ready"
+        assert ready_msg["language_hint"] == "hi"
+        ws.send_bytes(audio_short)
+        ws.send_json({"type": "stop"})
+        while True:
+            msg = ws.receive_json()
+            if msg.get("type") == "final":
+                assert msg["transcript"] == "कृपया रिपोर्ट सेव करें"
+                assert msg["language"] == "hi"
+                break

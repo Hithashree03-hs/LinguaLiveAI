@@ -397,6 +397,9 @@ async def websocket_transcribe(
                 if not session.is_paused and session.should_run_inference():
                     if not await safe_send({"type": "status", "status": "processing"}):
                         break
+                    if stop_event.is_set():
+                        infer_event.set()
+                        continue
                     try:
                         update = await loop.run_in_executor(
                             speech_engine.get_executor(),
@@ -552,7 +555,12 @@ async def websocket_transcribe(
                         )
                         continue
 
-                    if session.should_run_inference():
+                    if (
+                        not stop_event.is_set()
+                        and not pause_flush_event.is_set()
+                        and not session.is_paused
+                        and session.should_run_inference()
+                    ):
                         infer_event.set()
 
             elif text_payload is not None:
@@ -623,6 +631,7 @@ async def websocket_transcribe(
 
                 elif action == "stop":
                     session.is_paused = False
+                    pause_flush_event.clear()
                     stop_received_monotonic = time.monotonic()
                     raw_bytes, decoded_bytes, audio_seconds = session.finalization_audio_progress()
                     logger.info(
