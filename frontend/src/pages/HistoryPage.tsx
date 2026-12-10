@@ -8,10 +8,12 @@ import {
   Eye,
   FileText,
   Mic,
+  Pencil,
   Search,
   Trash2,
 } from 'lucide-react'
 import { ApiError, transcriptionsApi } from '../api/client'
+import { TranscriptionEditorModal } from '../components/transcription/TranscriptionEditorModal'
 import {
   ConfirmModal,
   EmptyState,
@@ -41,6 +43,7 @@ export function HistoryPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
+  const [editTarget, setEditTarget] = useState<Transcription | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Transcription | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
 
@@ -237,6 +240,15 @@ export function HistoryPage() {
                   </Link>
                   <button
                     type="button"
+                    onClick={() => setEditTarget(item)}
+                    className="rounded-xl border border-slate-200 p-2 text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    title="Edit transcription"
+                    aria-label={`Edit ${item.title}`}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => handleCopy(item)}
                     className="rounded-xl border border-slate-200 p-2 text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                     title="Copy transcript"
@@ -323,6 +335,14 @@ export function HistoryPage() {
           }
         />
       )}
+
+      <TranscriptionEditorModal
+        open={Boolean(editTarget)}
+        mode="edit"
+        initialItem={editTarget}
+        onClose={() => setEditTarget(null)}
+        onSaved={loadTranscriptions}
+      />
 
       <ConfirmModal
         open={Boolean(deleteTarget)}

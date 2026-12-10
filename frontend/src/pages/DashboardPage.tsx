@@ -1,18 +1,30 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   AlertCircle,
   ArrowRight,
   Clock,
+  Copy,
+  Eye,
   FileText,
   Languages,
   Mic,
+  Pencil,
+  Plus,
+  Trash2,
   TrendingUp,
 } from 'lucide-react'
 import { ApiError, transcriptionsApi } from '../api/client'
-import { EmptyState, LanguageBadge, Skeleton } from '../components/ui/Primitives'
+import { TranscriptionEditorModal } from '../components/transcription/TranscriptionEditorModal'
+import {
+  ConfirmModal,
+  EmptyState,
+  LanguageBadge,
+  Skeleton,
+} from '../components/ui/Primitives'
 import { useAuth } from '../context/AuthContext'
-import type { TranscriptionStatsResponse } from '../types'
+import { useToast } from '../context/ToastContext'
+import type { Transcription, TranscriptionStatsResponse } from '../types'
 import {
   formatHumanDuration,
   formatRelativeDate,
@@ -21,11 +33,16 @@ import {
 
 export function DashboardPage() {
   const { user } = useAuth()
+  const { showToast } = useToast()
   const [stats, setStats] = useState<TranscriptionStatsResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null)
+  const [editTarget, setEditTarget] = useState<Transcription | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<Transcription | null>(null)
+  const [isDeleting, setIsDeleting] = useState(false)
 
-  const fetchStats = async () => {
+  const fetchStats = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
@@ -36,11 +53,35 @@ export function DashboardPage() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     void fetchStats()
-  }, [])
+  }, [fetchStats])
+
+  const handleCopy = async (item: Transcription) => {
+    try {
+      await navigator.clipboard.writeText(item.transcript)
+      showToast('Transcript copied to clipboard.', 'success')
+    } catch {
+      showToast('Failed to copy text.', 'error')
+    }
+  }
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return
+    setIsDeleting(true)
+    try {
+      await transcriptionsApi.remove(deleteTarget.id)
+      showToast('Transcription deleted.', 'success')
+      setDeleteTarget(null)
+      await fetchStats()
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.detail : 'Failed to delete transcription.', 'error')
+    } finally {
+      setIsDeleting(false)
+    }
+  }
 
   const maxDailyCount = stats
     ? Math.max(1, ...stats.daily_activity.map((d) => d.count))
@@ -61,13 +102,27 @@ export function DashboardPage() {
           </p>
         </div>
 
-        <Link
-          to="/transcribe"
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-700"
-        >
-          <Mic className="h-4 w-4" />
-          New Live Transcription
-        </Link>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setEditTarget(null)
+              setEditorMode('create')
+            }}
+            className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Plus className="h-4 w-4" />
+            New Note
+          </button>
+
+          <Link
+            to="/transcribe"
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-700"
+          >
+            <Mic className="h-4 w-4" />
+            New Live Transcription
+          </Link>
+        </div>
       </div>
 
       {error && (
@@ -261,12 +316,17 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {/* Recent Recordings */}
+      {/* Recent Transcription History with CRUD */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-            Recent Recordings
-          </h2>
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+              Recent Transcription History
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              View, edit, copy, or delete your stored database transcriptions
+            </p>
+          </div>
           <Link
             to="/history"
             className="inline-flex items-center gap-1 text-xs font-medium text-brand-600 hover:text-brand-700 dark:text-brand-400"
@@ -285,28 +345,69 @@ export function DashboardPage() {
         ) : stats && stats.recent_transcriptions.length > 0 ? (
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {stats.recent_transcriptions.map((item) => (
-              <Link
+              <div
                 key={item.id}
-                to={`/transcriptions/${item.id}`}
-                className="flex flex-col gap-2 py-3.5 transition hover:bg-slate-50/80 sm:flex-row sm:items-center sm:justify-between sm:rounded-xl sm:px-3 dark:hover:bg-slate-800/40"
+                className="flex flex-col gap-3 py-3.5 transition hover:bg-slate-50/80 sm:flex-row sm:items-center sm:justify-between sm:rounded-xl sm:px-3 dark:hover:bg-slate-800/40"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                    <Link
+                      to={`/transcriptions/${item.id}`}
+                      className="truncate text-sm font-medium text-slate-900 hover:text-brand-600 dark:text-slate-100 dark:hover:text-brand-400"
+                    >
                       {item.title}
-                    </p>
+                    </Link>
                     <LanguageBadge language={item.language} />
                   </div>
-                  <p className="mt-1 truncate text-xs text-slate-500 dark:text-slate-400">
+                  <p className="mt-1 line-clamp-2 text-xs text-slate-500 dark:text-slate-400">
                     {item.transcript}
                   </p>
+                  <div className="mt-1.5 flex items-center gap-3 text-[11px] text-slate-400 dark:text-slate-500">
+                    <span className="font-mono">{formatHumanDuration(item.duration)}</span>
+                    <span>{formatRelativeDate(item.created_at)}</span>
+                  </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
-                  <span className="font-mono">{formatHumanDuration(item.duration)}</span>
-                  <span>{formatRelativeDate(item.created_at)}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Link
+                    to={`/transcriptions/${item.id}`}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-white dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    View
+                  </Link>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditTarget(item)
+                      setEditorMode('edit')
+                    }}
+                    className="rounded-xl border border-slate-200 p-2 text-slate-600 transition hover:bg-white dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    title="Edit transcription"
+                    aria-label={`Edit ${item.title}`}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(item)}
+                    className="rounded-xl border border-slate-200 p-2 text-slate-600 transition hover:bg-white dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    title="Copy transcript"
+                    aria-label={`Copy ${item.title}`}
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget(item)}
+                    className="rounded-xl border border-slate-200 p-2 text-rose-600 transition hover:bg-rose-50 dark:border-slate-700 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                    title="Delete transcription"
+                    aria-label={`Delete ${item.title}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-              </Link>
+              </div>
             ))}
           </div>
         ) : (
@@ -326,6 +427,28 @@ export function DashboardPage() {
           />
         )}
       </div>
+
+      <TranscriptionEditorModal
+        open={editorMode !== null}
+        mode={editorMode === 'edit' ? 'edit' : 'create'}
+        initialItem={editTarget}
+        onClose={() => {
+          setEditorMode(null)
+          setEditTarget(null)
+        }}
+        onSaved={fetchStats}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="Delete Transcription"
+        description={`Are you sure you want to permanently delete "${deleteTarget?.title}"? This action cannot be undone.`}
+        confirmLabel="Delete"
+        danger
+        isBusy={isDeleting}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </div>
   )
 }

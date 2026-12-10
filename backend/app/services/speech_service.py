@@ -72,6 +72,19 @@ _ROMAN_HINDI_WORDS = frozenset({
     "aapke", "aapka", "apko", "aapko", "meri", "mera", "mere", "tum", "tera",
 })
 
+_PROTECTED_HINDI_CONTENT = frozenset({
+    "आज", "हम", "हमें", "हमने", "आप", "मैं", "है", "हैं", "था", "थी", "थे",
+    "और", "फिर", "कर", "करना", "करते", "करें", "करेंगे", "रहा", "रहे", "रही",
+    "नहीं", "नमस्ते", "दोस्तो", "दोस्तों", "जाँच", "जांच", "कृपया", "अभी",
+    "अपनी", "अपना", "अपने", "लिए", "साथ", "क्योंकि", "प्रणाली", "सटीकता", "गति",
+})
+
+_ENGLISH_TRANSLATION_FILLERS = frozenset({
+    "today", "friends", "everyone", "please", "thank", "thanks", "tomorrow",
+    "yesterday", "always", "already", "people", "something", "nothing",
+    "everything", "enjoying", "celebrating",
+})
+
 
 @dataclass(slots=True)
 class SegmentSnapshot:
@@ -347,42 +360,141 @@ def _fuse_hinglish_with_hi_base(
                 if not matching_en:
                     continue
 
+                def _eval_en_slice(
+                    cand_en: list[tuple[int, tuple[float, float, str, float | None]]],
+                ) -> tuple[bool, float, float, float, float, float, float, int] | None:
+                    c_en_str = " ".join(ew[2] for _, ew in cand_en)
+                    c_en_probs = [float(ew[3]) for _, ew in cand_en if ew[3] is not None]
+                    if not c_en_probs:
+                        return None
+                    c_norm_tokens = [
+                        _EDGE_PUNCT_RE.sub("", ew[2].strip()).lower()
+                        for _, ew in cand_en
+                    ]
+                    if any(tok in _ROMAN_HINDI_WORDS for tok in c_norm_tokens if tok):
+                        return None
+                    c_en_avg = sum(c_en_probs) / len(c_en_probs)
+                    c_sim = _phonetic_similarity(hi_str, c_en_str)
+                    c_first_sim = _phonetic_similarity(sub_hi[0][2], cand_en[0][1][2])
+                    c_last_sim = _phonetic_similarity(sub_hi[-1][2], cand_en[-1][1][2])
+                    b_min = 0.42 if span_len >= 2 else 0.35
+                    b_ok = c_first_sim >= b_min and c_last_sim >= b_min
+                    return (
+                        b_ok,
+                        c_sim,
+                        c_en_avg,
+                        c_first_sim,
+                        c_last_sim,
+                        float(len(cand_en)),
+                        float(len(_consonant_skeleton(c_en_str))),
+                        len(cand_en),
+                    )
+
                 hi_str = " ".join(x[2] for x in sub_hi)
-                en_str = " ".join(ew[2] for _, ew in matching_en)
                 hi_probs = [float(x[3]) for x in sub_hi if x[3] is not None]
-                en_probs = [float(ew[3]) for _, ew in matching_en if ew[3] is not None]
-                if not en_probs:
+                hi_avg = sum(hi_probs) / len(hi_probs) if hi_probs else 0.0
+                has_mixed_token = any(_LATIN_RE.search(x[2]) for x in sub_hi)
+
+                candidate_slices: list[list[tuple[int, tuple[float, float, str, float | None]]]] = [
+                    matching_en
+                ]
+                if len(matching_en) >= 2:
+                    candidate_slices.append(matching_en[:-1])
+                    candidate_slices.append(matching_en[1:])
+                if len(matching_en) >= 3:
+                    candidate_slices.append(matching_en[1:-1])
+
+                best_choice: tuple[
+                    tuple[bool, float, float, float, float, float, float, int],
+                    list[tuple[int, tuple[float, float, str, float | None]]],
+                ] | None = None
+                full_metrics = _eval_en_slice(matching_en)
+                if full_metrics is not None:
+                    best_choice = (full_metrics, matching_en)
+                for cand in candidate_slices[1:]:
+                    metrics = _eval_en_slice(cand)
+                    if metrics is None or not metrics[0]:
+                        continue
+                    score = (
+                        metrics[0],
+                        round(metrics[1], 3),
+                        round(metrics[2], 3),
+                        metrics[7],
+                    )
+                    if best_choice is None or score > (
+                        best_choice[0][0],
+                        round(best_choice[0][1], 3),
+                        round(best_choice[0][2], 3),
+                        best_choice[0][7],
+                    ):
+                        best_choice = (metrics, cand)
+
+                if best_choice is None:
                     continue
-                en_norm_tokens = [
-                    _EDGE_PUNCT_RE.sub("", ew[2].strip()).lower()
+                (
+                    boundary_ok,
+                    sim,
+                    en_avg,
+                    first_sim,
+                    last_sim,
+                    _,
+                    en_skel_len_f,
+                    en_count,
+                ), matching_en = best_choice
+                en_skel_len = int(en_skel_len_f)
+                en_clean_tokens = [
+                    _EDGE_PUNCT_RE.sub("", ew[2].strip())
                     for _, ew in matching_en
                 ]
-                if any(tok in _ROMAN_HINDI_WORDS for tok in en_norm_tokens if tok):
-                    continue
-                hi_avg = sum(hi_probs) / len(hi_probs) if hi_probs else 0.0
-                en_avg = sum(en_probs) / len(en_probs)
-                sim = _phonetic_similarity(hi_str, en_str)
-                first_sim = _phonetic_similarity(sub_hi[0][2], matching_en[0][1][2])
-                last_sim = _phonetic_similarity(sub_hi[-1][2], matching_en[-1][1][2])
-                boundary_min = 0.42 if span_len >= 2 else 0.35
-                has_mixed_token = any(_LATIN_RE.search(x[2]) for x in sub_hi)
-                en_skel_len = len(_consonant_skeleton(en_str))
+                en_lower_tokens = [tok.lower() for tok in en_clean_tokens if tok]
+                hi_clean_tokens = [
+                    _EDGE_PUNCT_RE.sub("", x[2].strip())
+                    for x in sub_hi
+                ]
+                has_protected_hi = any(
+                    tok in _PROTECTED_HINDI_CONTENT and float(w[3] or 0.0) >= 0.45
+                    for w, tok in zip(sub_hi, hi_clean_tokens)
+                    if tok
+                )
+                matched_en_dur = sum(max(0.05, ew[1] - ew[0]) for _, ew in matching_en)
+                sub_hi_dur = max(0.05, sub_end - sub_start)
+                en_span_cov = matched_en_dur / sub_hi_dur
 
-                if first_sim >= boundary_min and last_sim >= boundary_min and en_avg >= 0.68:
+                is_low_hi_strong_en_phrase = (
+                    span_len >= 2
+                    and en_count >= 2
+                    and hi_avg < 0.38
+                    and en_avg >= 0.75
+                    and not has_protected_hi
+                    and en_span_cov >= 0.55
+                    and not any(tok in _ENGLISH_TRANSLATION_FILLERS for tok in en_lower_tokens)
+                    and len(en_clean_tokens) >= 2
+                    and all(len(tok) >= 6 for tok in en_clean_tokens if tok)
+                )
+
+                if (boundary_ok and en_avg >= 0.68 and (span_len == 1 or en_span_cov >= 0.55)) or is_low_hi_strong_en_phrase:
                     is_mixed_subword = has_mixed_token and sim >= 0.45
-                    is_translit_phrase = (
-                        hi_avg < 0.55
-                        and sim >= 0.52
-                        and (len(matching_en) >= 2 or en_skel_len >= 4)
-                    ) or (
-                        len(matching_en) >= 3
-                        and en_skel_len >= 12
-                        and en_avg >= 0.78
-                        and hi_avg < 0.72
-                        and sim >= 0.45
+                    is_translit_phrase = (not has_protected_hi) and (
+                        (
+                            hi_avg < 0.55
+                            and sim >= 0.52
+                            and (en_count >= 2 or en_skel_len >= 4)
+                        )
+                        or (
+                            en_count >= 3
+                            and en_skel_len >= 12
+                            and en_avg >= 0.78
+                            and hi_avg < 0.72
+                            and sim >= 0.45
+                        )
                     )
                     is_crisp_tech_term = sim >= 0.72 and en_avg >= 0.78 and en_skel_len >= 5
-                    if is_mixed_subword or is_translit_phrase or is_crisp_tech_term:
+                    if (
+                        is_mixed_subword
+                        or is_translit_phrase
+                        or is_crisp_tech_term
+                        or is_low_hi_strong_en_phrase
+                    ):
                         for en_idx, ew in matching_en:
                             used_en.add(en_idx)
                             output.append(ew)
@@ -1123,7 +1235,7 @@ class SpeechEngine:
         # decoder latency and avoid beam-search Romanized/translated drift.
         effective_beam = 1 if settings.WHISPER_MODEL_SIZE in {"tiny", "base"} else beam_size
         collect_w = use_word_timestamps or is_mixed_window or (
-            allow_vad_fallback and decode_lang == "hi"
+            decode_lang == "hi" and (allow_vad_fallback or lang_arg is None)
         )
 
         if decode_lang == "hi" and not is_mixed_window:
@@ -1164,13 +1276,13 @@ class SpeechEngine:
             hi_avg_prob = sum(hi_probs) / len(hi_probs) if hi_probs else 1.0
             has_mixed_subword = any(_DEVANAGARI_RE.search(w[2]) and _LATIN_RE.search(w[2]) for w in hi_words)
             needs_en_rescue = (
-                allow_vad_fallback
+                (allow_vad_fallback or lang_arg is None)
                 and bool(hi_words)
                 and (
                     bool(_LATIN_RE.search(hi_text))
                     or has_mixed_subword
                     or en_prob >= 0.004
-                    or hi_avg_prob < 0.50
+                    or hi_avg_prob < (0.50 if allow_vad_fallback else 0.55)
                 )
             )
             if needs_en_rescue:
@@ -1197,7 +1309,7 @@ class SpeechEngine:
                 hi_lat = _latin_word_set(hi_words)
                 en_lat = _latin_word_set(en_words)
                 non_en_latin = [w for w in hi_lat if w not in en_lat and len(w) >= 2]
-                if (
+                if allow_vad_fallback and (
                     len(non_en_latin) >= 3
                     or (not _DEVANAGARI_RE.search(hi_text) and raw_lang_normalized == "hi" and raw_prob >= 0.80)
                 ):

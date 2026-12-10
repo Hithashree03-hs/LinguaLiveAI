@@ -2683,7 +2683,48 @@ def test_hinglish_fusion_protects_hindi_and_english_terms_without_translating():
     assert "live transcription application" in text_3
     assert "आज हम" in text_3 and "कर रहे हैं" in text_3
 
-    # 4. VAD pause grouping splits pauses >=0.5s while keeping fragments compact
+    # 4. Edge-overlap trimming recovers multi-word English phrase without trailing 'and',
+    # recovers low-conf Devanagari over multi-word content phrases >=6 chars, and NEVER translates fillers
+    hi_edge = [
+        (0.0, 0.5, "आज", 0.65),
+        (0.5, 1.0, "पूदेट", 0.39),
+        (1.0, 1.7, "सेत्णशार", 0.32),
+        (1.7, 2.2, "करना", 0.68),
+        (2.2, 2.7, "है", 0.80),
+        (2.7, 3.2, "ले", 0.34),
+        (3.2, 3.7, "ने", 0.25),
+        (3.7, 4.3, "नाज", 0.34),
+    ]
+    en_edge = [
+        (0.0, 0.5, "Today", 0.85),
+        (0.5, 0.9, "update", 0.82),
+        (0.9, 1.4, "settings", 0.84),
+        (1.4, 1.7, "and", 0.88),
+        (2.7, 3.5, "before", 0.80),
+        (3.5, 4.3, "deployment", 0.88),
+    ]
+    fused_edge, changed_edge = _fuse_hinglish_with_hi_base(hi_edge, en_edge)
+    text_edge = " ".join(w[2] for w in fused_edge)
+    assert changed_edge is True
+    assert "Today" not in text_edge
+    assert "update settings" in text_edge
+    assert "before deployment" in text_edge
+    assert "आज" in text_edge and "करना है" in text_edge
+
+    # Filler phrase ('Today we will') over weak Hindi must NEVER translate Hindi into English
+    hi_filler = [
+        (0.0, 0.5, "अज", 0.30),
+        (0.5, 1.0, "असनाye", 0.32),
+    ]
+    en_filler = [
+        (0.0, 0.4, "Today", 0.88),
+        (0.4, 0.7, "we", 0.90),
+        (0.7, 1.0, "will", 0.89),
+    ]
+    fused_filler, _ = _fuse_hinglish_with_hi_base(hi_filler, en_filler)
+    assert "Today" not in " ".join(w[2] for w in fused_filler)
+
+    # 5. VAD pause grouping splits pauses >=0.5s while keeping fragments compact
     groups = _group_vad_speech_chunks(
         [
             {"start": 0, "end": 32000},
