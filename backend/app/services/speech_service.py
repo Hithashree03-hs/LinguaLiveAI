@@ -100,6 +100,28 @@ def _is_silence_hallucination_text(text: str) -> bool:
     return cleaned in _SILENCE_HALLUCINATION_PHRASES
 
 
+def _should_drop_silence_segments(segments: list, un_vaded: bool = False) -> bool:
+    """Return True when Whisper output on noise/un-VADed audio is a likely hallucination."""
+    if not segments:
+        return False
+    joined = " ".join((getattr(seg, "text", "") or "").strip() for seg in segments)
+    if un_vaded and _is_silence_hallucination_text(joined):
+        return True
+    no_speech_vals = [
+        float(getattr(seg, "no_speech_prob", 0.0) or 0.0) for seg in segments
+    ]
+    avg_no_speech = sum(no_speech_vals) / len(no_speech_vals)
+    if avg_no_speech < 0.72:
+        return False
+    if _is_silence_hallucination_text(joined):
+        return True
+    logprobs = [getattr(seg, "avg_logprob", None) for seg in segments]
+    valid_lps = [float(lp) for lp in logprobs if lp is not None]
+    if valid_lps:
+        return (sum(valid_lps) / len(valid_lps)) < -0.65
+    return un_vaded
+
+
 @dataclass(slots=True)
 class SegmentSnapshot:
     """Timestamped transcript segment returned to the client."""
@@ -866,7 +888,7 @@ class SpeechEngine:
             length_penalty=1.0,
             repetition_penalty=1.05,
             no_repeat_ngram_size=4,
-            log_prob_threshold=-1.5,
+            log_prob_threshold=-1.0,
             no_speech_threshold=0.6,
             compression_ratio_threshold=2.4,
             condition_on_previous_text=False,
@@ -926,7 +948,7 @@ class SpeechEngine:
             if options.no_speech_threshold is not None:
                 should_skip = result.no_speech_prob > options.no_speech_threshold
                 if (
-                    result.no_speech_prob < 0.85
+                    result.no_speech_prob < 0.72
                     and options.log_prob_threshold is not None
                     and avg_logprob_single > options.log_prob_threshold
                 ):
@@ -1035,13 +1057,8 @@ class SpeechEngine:
                     encoder_output=encoder_output,
                 )
             )
-        if raw_segments:
-            avg_no_speech = sum(
-                float(getattr(seg, "no_speech_prob", 0.0) or 0.0) for seg in raw_segments
-            ) / len(raw_segments)
-            joined_raw = " ".join((getattr(seg, "text", "") or "").strip() for seg in raw_segments)
-            if avg_no_speech >= 0.72 and _is_silence_hallucination_text(joined_raw):
-                raw_segments = []
+        if _should_drop_silence_segments(raw_segments):
+            raw_segments = []
 
         avg_lp = (
             sum(float(getattr(seg, "avg_logprob", 0.0)) for seg in raw_segments) / len(raw_segments)
@@ -1540,9 +1557,10 @@ class SpeechEngine:
 
             if use_vad and has_native_detect:
                 vad_started = time.perf_counter()
+                vad_opts = VadOptions(min_speech_duration_ms=180, **vad_params)
                 speech_chunks = get_speech_timestamps(
                     transcribe_audio,
-                    VadOptions(**vad_params),
+                    vad_opts,
                 )
                 if not speech_chunks:
                     logger.info(
@@ -1872,26 +1890,29 @@ class SpeechEngine:
 
             primary_decode_started = time.perf_counter()
             segments_iter, info = model.transcribe(model_audio, **kwargs)
-            if speech_chunks and vad_audio_for_transcription is not None:
-                segments_iter = restore_speech_timestamps(
-                    (
-                        segment
-                        if hasattr(segment, "words")
-                        else SimpleNamespace(
-                            start=segment.start,
-                            end=segment.end,
-                            text=segment.text,
-                            words=None,
+            raw_segment_list = list(segments_iter)
+            if _should_drop_silence_segments(raw_segment_list, un_vaded=not use_vad):
+                collected, primary_words = [], []
+            else:
+                if speech_chunks and vad_audio_for_transcription is not None:
+                    raw_segment_list = list(
+                        restore_speech_timestamps(
+                            (
+                                segment
+                                if hasattr(segment, "words")
+                                else SimpleNamespace(
+                                    start=segment.start,
+                                    end=segment.end,
+                                    text=segment.text,
+                                    words=None,
+                                )
+                                for segment in raw_segment_list
+                            ),
+                            speech_chunks,
+                            TARGET_SAMPLE_RATE,
                         )
-                        for segment in segments_iter
-                    ),
-                    speech_chunks,
-                    TARGET_SAMPLE_RATE,
-                )
-            collected, primary_words = _collect_hypothesis(segments_iter)
-            if not use_vad and collected and _is_silence_hallucination_text(" ".join(s[2] for s in collected)):
-                collected = []
-                primary_words = []
+                    )
+                collected, primary_words = _collect_hypothesis(raw_segment_list)
             logger.info(
                 "Whisper primary decode finished: language=%s audio_dur=%.2fs segments=%d elapsed_ms=%.1f",
                 decode_lang or "auto",

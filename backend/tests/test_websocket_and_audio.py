@@ -2996,3 +2996,17 @@ def test_silence_click_and_hallucination_suppression() -> None:
     assert _is_silence_hallucination_text("Thank you.") is True
     assert _is_silence_hallucination_text("Today we are reviewing the database schema.") is False
 
+    # 5. Short un-VADed ambient hallucinations ("I'm going to do it.", "You are here.") are also suppressed
+    class AmbientHallucinationModel:
+        def transcribe(self, audio_pcm, **kwargs):
+            if kwargs.get("vad_filter"):
+                return [], SimpleNamespace(language="en", language_probability=0.3, duration_after_vad=0.0)
+            seg = SimpleNamespace(start=0.0, end=1.2, text="I'm going to do it.", no_speech_prob=0.78, avg_logprob=-0.8)
+            return [seg], SimpleNamespace(language="en", language_probability=0.95, duration_after_vad=1.2)
+
+    amb_engine = SpeechEngine()
+    amb_engine._model = AmbientHallucinationModel()  # type: ignore[assignment]
+    amb_segs, _, _ = amb_engine.transcribe_window(audible_hum, language_hint="en", allow_vad_fallback=True)
+    assert amb_segs == []
+
+
