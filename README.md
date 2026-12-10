@@ -56,8 +56,8 @@ Built with **React, TypeScript, Vite, Tailwind CSS, FastAPI, WebSockets, Postgre
 |  MediaRecorder (1s WebM/Opus chunks) + Web Audio AnalyserNode     |
 +---------------------------------+---------------------------------+
                                   |
-             Binary Audio Chunks  |  JSON Control (auth/pause/resume/stop)
-             WSS /api/ws/transcribe (first-frame JWT auth)
+            Binary Audio Chunks   |  JSON Control (auth/pause/resume/stop)
+            WSS /api/ws/transcribe (first-frame JWT auth)
                                   v
 +-------------------------------------------------------------------+
 |                         FastAPI Backend                           |
@@ -67,7 +67,7 @@ Built with **React, TypeScript, Vite, Tailwind CSS, FastAPI, WebSockets, Postgre
 |  4. Segment-boundary confirmation emits confirmed + interim text  |
 +---------------------------------+---------------------------------+
                                   |
-              REST CRUD (/api/auth/*, /api/transcriptions/*)
+             REST CRUD (/api/auth/*, /api/transcriptions/*)
                                   v
 +-------------------------------------------------------------------+
 |                   PostgreSQL (Local or Neon SSL)                  |
@@ -77,6 +77,7 @@ Built with **React, TypeScript, Vite, Tailwind CSS, FastAPI, WebSockets, Postgre
 ```
 
 ### Why Chunk-Based Sliding-Window Streaming?
+
 Faster-Whisper is an encoder-decoder model rather than a frame-by-frame transducer. Sending isolated 1-second chunks blindly cuts words at chunk boundaries and drops sentence context. LinguaLive decodes the growing WebM/Opus stream via PyAV, processes an active sliding window `[window_start_sec : end]` with `vad_filter=True`, commits completed segments at natural boundaries once stabilized across passes, and executes a final unclipped pass on `stop`.
 
 ---
@@ -159,20 +160,24 @@ Procucev-AI-Assignment/
 - **Python**: 3.11 or newer
 - **Node.js**: 20+ (with `npm`)
 - **PostgreSQL**: 15+ (local PostgreSQL or a managed Neon PostgreSQL database)
-- *Note on FFmpeg*: No separate system FFmpeg binary is required because `av` (PyAV) bundles FFmpeg audio codecs directly.
+- **Note on FFmpeg**: No separate system FFmpeg binary is required because `av` (PyAV) bundles FFmpeg audio codecs directly.
 
 ---
 
 ## Environment Configuration
 
 1. Copy `.env.example` into `backend/.env`:
+
    ```bash
    cp .env.example backend/.env
    ```
+
 2. Generate a secure JWT signing key:
+
    ```bash
    python -c "import secrets; print(secrets.token_urlsafe(48))"
    ```
+
 3. Update `backend/.env` with your PostgreSQL connection string (`DATABASE_URL`), `JWT_SECRET_KEY`, and allowed `CORS_ORIGINS`.
 
 > **Security Note**: Never commit `.env` files, database passwords, or JWT secrets. In production (`APP_ENV=production`), the backend refuses to start if `JWT_SECRET_KEY` is missing or left as a placeholder.
@@ -212,7 +217,17 @@ Measured local process memory footprints on Python 3.11 (`int8` quantization):
 | `small` | `int8` | ~324 MB | ~669 MB (+ ~94 MB FastAPI baseline) | **Recommended: Render Standard (2 GB RAM, 1 CPU)** or local dev — strongest Hindi-English code-switching |
 | `medium` | `int8` | ~1.0 GB+ | ~1.8 GB+ | 4 GB+ RAM CPU or GPU servers |
 
-> **Important Hosting Note**: Do **not** deploy `small` (`int8`) on a 512 MB RAM tier (its ~669 MB peak working set will exceed 512 MB and trigger OOM). Furthermore, Render Free tier (`0.1 CPU`, `512 MB`) has not been verified for real-time Faster-Whisper streaming and is not recommended for live WebSocket transcription. `render.yaml` is configured for `plan: standard` (`2 GB RAM, 1 CPU`) with `WHISPER_MODEL_SIZE=small`.
+> **Important Hosting Note**: Do **not** deploy `small` (`int8`) on a 512 MB RAM tier (its ~669 MB peak working set will exceed 512 MB and trigger OOM). The included `render.yaml` Blueprint is configured with `plan: standard` and `WHISPER_MODEL_SIZE=base`. Render Free (`0.1 CPU`, `512 MB RAM`) is a constrained testing environment and has not been verified for real-time Faster-Whisper WebSocket transcription. Although `base` has a lower memory footprint, limited CPU resources may affect transcription speed and responsiveness.
+
+### Model Configuration Defaults
+
+The model defaults differ by environment:
+
+- **Local development (`.env.example`)**: `WHISPER_MODEL_SIZE=small`.
+- **Render Blueprint (`render.yaml`)**: `WHISPER_MODEL_SIZE=base`, `WHISPER_DEVICE=cpu`, and `WHISPER_COMPUTE_TYPE=int8`.
+- **Free-tier testing**: `base` has a lower memory footprint than `small`, but available CPU resources can still limit real-time inference performance.
+
+The actual environment variables configured in your hosting provider take precedence over the example defaults.
 
 ---
 
@@ -223,8 +238,10 @@ Measured local process memory footprints on Python 3.11 (`int8` quantization):
 ```bash
 cd backend
 python -m venv .venv
+
 # Windows PowerShell: .venv\Scripts\Activate.ps1
 # macOS/Linux: source .venv/bin/activate
+
 pip install -r requirements-dev.txt
 alembic upgrade head
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
@@ -254,6 +271,7 @@ pytest -v
 ```
 
 Covers:
+
 - User registration, bcrypt password hashing, login, JWT validation, and profile updates.
 - Transcription CRUD, search, language filtering, sorting, pagination, dashboard stats, and single-save idempotency.
 - Strict cross-user data isolation (HTTP `404` on foreign records).
@@ -271,43 +289,58 @@ npm run build
 ## Deployment (Vercel + Render + Neon)
 
 ### 1. Database on Neon PostgreSQL
+
 1. Create a free PostgreSQL project on [Neon](https://neon.tech).
 2. Copy the pooled or direct connection string (`postgresql://USER:PASSWORD@HOST/DB?sslmode=require`).
 
 ### 2. Backend on Render
-1. Connect your GitHub repository to [Render](https://render.com) (you can use the included `render.yaml` Blueprint or configure a Web Service manually with Root Directory `backend`).
-2. Set Build Command: `pip install -r requirements.txt`
-3. Set Start Command: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-4. Set Health Check Path: `/api/health`
-5. Configure Environment Variables:
+
+1. Connect your GitHub repository to [Render](https://render.com). You can use the included `render.yaml` Blueprint or configure a Web Service manually with Root Directory `backend`.
+2. Set Build Command: `pip install -r requirements.txt`.
+3. Set Start Command: `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
+4. Set Health Check Path: `/api/health`.
+5. Configure the following environment variables:
+
    - `APP_ENV=production`
    - `DATABASE_URL=<Neon connection string>`
-   - `JWT_SECRET_KEY=<generated 48+ char random secret>`
+   - `JWT_SECRET_KEY=<generated 48+ character random secret>`
    - `CORS_ORIGINS=https://your-app.vercel.app`
-   - `WHISPER_MODEL_SIZE=small` (configured for Render Standard `2 GB RAM, 1 CPU` in `render.yaml`; use `base` only if targeting >= 512 MB–1 GB single-user testing)
+   - `WHISPER_MODEL_SIZE=base` (matches the included `render.yaml` Blueprint).
+   - `WHISPER_DEVICE=cpu`
    - `WHISPER_COMPUTE_TYPE=int8`
+   - `WHISPER_CPU_THREADS=2`
    - `WHISPER_PRELOAD_ON_STARTUP=true`
    - `WHISPER_CACHE_DIR=/tmp/whisper_models`
 
+**Hosting plan considerations:**
+
+- The included Blueprint specifies `plan: standard`. Check the current Render pricing and resource allocation before deploying it.
+- If using Render Free, select the `base` model and understand that the available CPU and memory may not provide reliable real-time transcription performance.
+- Do not select `small` on a 512 MB RAM instance because its measured peak memory requirement exceeds that limit.
+- Model selection, CPU allocation, memory availability, and concurrent users all affect transcription performance.
+
 ### 3. Frontend on Vercel
+
 1. Import the repository into [Vercel](https://vercel.com) with Root Directory set to `frontend`.
 2. `frontend/vercel.json` is included to handle client-side React Router rewrites.
-3. Add Environment Variables:
+3. Add the following environment variables:
+
    - `VITE_API_URL=https://your-lingualive-backend.onrender.com`
    - `VITE_WS_URL=wss://your-lingualive-backend.onrender.com`
+
 4. Deploy and update `CORS_ORIGINS` on Render to match your exact Vercel domain.
 
 ---
 
 ## Screenshots
 
-> Replace these placeholders with actual captured screenshots after deploying or running locally.
+Replace these placeholders with actual captured screenshots after deploying or running locally.
 
 | View | Preview |
 | --- | --- |
-| **Landing Page** | `![Landing Page](docs/screenshots/landing-page.png)` |
-| **Dashboard Overview** | `![Dashboard](docs/screenshots/dashboard.png)` |
-| **Live Transcription Studio** | `![Live Transcription](docs/screenshots/live-transcription.png)` |
-| **Transcription History** | `![Transcription History](docs/screenshots/history.png)` |
-| **Transcription Details & Editor** | `![Transcription Details](docs/screenshots/details.png)` |
-| **Dark Theme Settings** | `![Settings Dark Mode](docs/screenshots/settings-dark.png)` |
+| **Landing Page** | ![Landing Page](docs/screenshots/landing-page.png) |
+| **Dashboard Overview** | ![Dashboard](docs/screenshots/dashboard.png) |
+| **Live Transcription Studio** | ![Live Transcription](docs/screenshots/live-transcription.png) |
+| **Transcription History** | ![Transcription History](docs/screenshots/history.png) |
+| **Transcription Details & Editor** | ![Transcription Details](docs/screenshots/details.png) |
+| **Dark Theme Settings** | ![Settings Dark Mode](docs/screenshots/settings-dark.png) |
