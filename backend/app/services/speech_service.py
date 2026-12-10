@@ -89,7 +89,9 @@ _ENGLISH_TRANSLATION_FILLERS = frozenset({
 _SILENCE_HALLUCINATION_PHRASES = frozenset({
     "i'm sorry", "im sorry", "sorry", "thank you", "thank you very much",
     "thanks", "thanks for watching", "thanks for listening", "bye", "bye bye",
-    "goodbye", "you", "hmm", "uh", "um", "अं", "धन्यवाद", "शुक्रिया",
+    "goodbye", "you", "yeah", "yes", "okay", "ok", "hmm", "uh", "um",
+    "you are here", "i'm going to do it", "left on my back",
+    "अं", "धन्यवाद", "शुक्रिया",
 })
 
 
@@ -100,7 +102,11 @@ def _is_silence_hallucination_text(text: str) -> bool:
     return cleaned in _SILENCE_HALLUCINATION_PHRASES
 
 
-def _should_drop_silence_segments(segments: list, un_vaded: bool = False) -> bool:
+def _should_drop_silence_segments(
+    segments: list,
+    un_vaded: bool = False,
+    max_dur: float | None = None,
+) -> bool:
     """Return True when Whisper output on noise/un-VADed audio is a likely hallucination."""
     if not segments:
         return False
@@ -111,14 +117,17 @@ def _should_drop_silence_segments(segments: list, un_vaded: bool = False) -> boo
         float(getattr(seg, "no_speech_prob", 0.0) or 0.0) for seg in segments
     ]
     avg_no_speech = sum(no_speech_vals) / len(no_speech_vals)
-    if avg_no_speech < 0.72:
-        return False
-    if _is_silence_hallucination_text(joined):
+    if avg_no_speech >= 0.45 and _is_silence_hallucination_text(joined):
         return True
     logprobs = [getattr(seg, "avg_logprob", None) for seg in segments]
     valid_lps = [float(lp) for lp in logprobs if lp is not None]
-    if valid_lps:
-        return (sum(valid_lps) / len(valid_lps)) < -0.65
+    avg_lp = (sum(valid_lps) / len(valid_lps)) if valid_lps else None
+    if max_dur is not None and max_dur <= 0.9 and avg_no_speech >= 0.40 and avg_lp is not None and avg_lp < -0.75:
+        return True
+    if avg_no_speech < 0.72:
+        return False
+    if avg_lp is not None:
+        return avg_lp < -0.65
     return un_vaded
 
 
@@ -1057,7 +1066,7 @@ class SpeechEngine:
                     encoder_output=encoder_output,
                 )
             )
-        if _should_drop_silence_segments(raw_segments):
+        if _should_drop_silence_segments(raw_segments, max_dur=max_dur):
             raw_segments = []
 
         avg_lp = (
@@ -1316,13 +1325,18 @@ class SpeechEngine:
             hi_avg_prob = sum(hi_probs) / len(hi_probs) if hi_probs else 1.0
             has_mixed_subword = any(_DEVANAGARI_RE.search(w[2]) and _LATIN_RE.search(w[2]) for w in hi_words)
             needs_en_rescue = (
-                (allow_vad_fallback or lang_arg is None)
-                and bool(hi_words)
+                bool(hi_words)
+                and (allow_vad_fallback or lang_arg is None)
                 and (
                     bool(_LATIN_RE.search(hi_text))
                     or has_mixed_subword
-                    or en_prob >= 0.004
-                    or hi_avg_prob < (0.50 if allow_vad_fallback else 0.55)
+                    or (
+                        lang_arg is None
+                        and (
+                            en_prob >= 0.004
+                            or hi_avg_prob < (0.50 if allow_vad_fallback else 0.55)
+                        )
+                    )
                 )
             )
             if needs_en_rescue:

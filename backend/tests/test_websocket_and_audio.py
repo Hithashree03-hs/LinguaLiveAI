@@ -2991,10 +2991,17 @@ def test_silence_click_and_hallucination_suppression() -> None:
     assert segs_hum == []
     assert len(hum_model.calls) == 2
 
-    # 4. Phrase matcher detects classic silence cliches cleanly
+    # 4. Phrase matcher and silence guard catch moderate-no-speech cliches and sub-0.9s noise hallucinations
     assert _is_silence_hallucination_text("I'm sorry.") is True
+    assert _is_silence_hallucination_text("Yeah.") is True
     assert _is_silence_hallucination_text("Thank you.") is True
     assert _is_silence_hallucination_text("Today we are reviewing the database schema.") is False
+
+    from app.services.speech_service import _should_drop_silence_segments
+    assert _should_drop_silence_segments([SimpleNamespace(text="I'm sorry.", no_speech_prob=0.48, avg_logprob=-0.4)]) is True
+    assert _should_drop_silence_segments([SimpleNamespace(text="Yeah.", no_speech_prob=0.50, avg_logprob=-0.5)]) is True
+    assert _should_drop_silence_segments([SimpleNamespace(text="अदना बुवना कर रहे हैं।", no_speech_prob=0.45, avg_logprob=-0.9)], max_dur=0.7) is True
+    assert _should_drop_silence_segments([SimpleNamespace(text="Good morning team.", no_speech_prob=0.02, avg_logprob=-0.3)], max_dur=5.0) is False
 
     # 5. Short un-VADed ambient hallucinations ("I'm going to do it.", "You are here.") are also suppressed
     class AmbientHallucinationModel:
