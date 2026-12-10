@@ -7,9 +7,11 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from faster_whisper import WhisperModel
+from faster_whisper.transcribe import restore_speech_timestamps
 from faster_whisper.vad import VadOptions, collect_chunks, get_speech_timestamps
 
 from app.core.config import settings
@@ -485,22 +487,52 @@ class SpeechEngine:
             detect_dur = original_duration
             detect_target_audio = audio_pcm
             is_final_recovery = False
+            speech_chunks: list[dict] | None = None
+            vad_audio_for_transcription: np.ndarray | None = None
+            transcribe_audio = (
+                np.concatenate(
+                    [audio_pcm, np.zeros(int(0.4 * TARGET_SAMPLE_RATE), dtype=np.float32)]
+                )
+                if allow_vad_fallback
+                else audio_pcm
+            )
 
             if use_vad and has_native_detect:
-                speech_chunks = get_speech_timestamps(audio_pcm, VadOptions(**vad_params))
+                vad_started = time.perf_counter()
+                speech_chunks = get_speech_timestamps(
+                    transcribe_audio,
+                    VadOptions(**vad_params),
+                )
                 if not speech_chunks:
                     logger.info(
-                        "Whisper pass (vad=True): audio_dur=%.2fs duration_after_vad=0.00s segments=0 lang=unknown (0.00)",
+                        "Whisper VAD prepared: audio_dur=%.2fs elapsed_ms=%.1f segments=0",
                         original_duration,
+                        (time.perf_counter() - vad_started) * 1000.0,
                     )
                     return [], "unknown", 0.0, 0.0, [], False
+                # Use the same VAD intervals for language detection and Whisper's
+                # primary/Hindi candidates. This avoids rerunning Silero VAD inside
+                # each model.transcribe() call while retaining the detected speech.
                 vad_chunks, _ = collect_chunks(audio_pcm, speech_chunks)
                 vad_audio = (
                     np.concatenate(vad_chunks, axis=0)
                     if vad_chunks
                     else np.empty(0, dtype=np.float32)
                 )
+                asr_vad_chunks, _ = collect_chunks(transcribe_audio, speech_chunks)
+                vad_audio_for_transcription = (
+                    np.concatenate(asr_vad_chunks, axis=0)
+                    if asr_vad_chunks
+                    else np.empty(0, dtype=np.float32)
+                )
                 detect_dur = round(float(vad_audio.size) / float(TARGET_SAMPLE_RATE), 2)
+                logger.info(
+                    "Whisper VAD prepared: audio_dur=%.2fs speech_dur=%.2fs segments=%d elapsed_ms=%.1f",
+                    original_duration,
+                    detect_dur,
+                    len(speech_chunks),
+                    (time.perf_counter() - vad_started) * 1000.0,
+                )
                 if detect_dur <= 0.0:
                     return [], "unknown", 0.0, 0.0, [], False
                 if (
@@ -524,9 +556,15 @@ class SpeechEngine:
                 )
 
             if lang_arg is None and has_native_detect:
+                detect_started = time.perf_counter()
                 raw_lang, raw_prob, all_probs = model.detect_language(
                     audio=detect_target_audio,
                     vad_filter=False,
+                )
+                logger.info(
+                    "Whisper language detection finished: audio_dur=%.2fs elapsed_ms=%.1f",
+                    detect_dur,
+                    (time.perf_counter() - detect_started) * 1000.0,
                 )
                 if all_probs:
                     for code, p in all_probs:
@@ -632,7 +670,7 @@ class SpeechEngine:
                 "best_of": 1 if beam_size <= 1 else 2,
                 "temperature": (0.0, 0.2) if allow_vad_fallback else 0.0,
                 "compression_ratio_threshold": 2.2,
-                "vad_filter": use_vad,
+                "vad_filter": use_vad and vad_audio_for_transcription is None,
                 "word_timestamps": use_word_timestamps or is_mixed_window,
                 "condition_on_previous_text": False,
                 "repetition_penalty": 1.02,
@@ -641,15 +679,13 @@ class SpeechEngine:
                 "no_speech_threshold": 0.6,
                 "log_prob_threshold": -1.0,
             }
-            if use_vad:
+            if use_vad and vad_audio_for_transcription is None:
                 kwargs["vad_parameters"] = vad_params
 
-            transcribe_audio = (
-                np.concatenate(
-                    [audio_pcm, np.zeros(int(0.4 * TARGET_SAMPLE_RATE), dtype=np.float32)]
-                )
-                if allow_vad_fallback
-                else audio_pcm
+            model_audio = (
+                vad_audio_for_transcription
+                if vad_audio_for_transcription is not None
+                else transcribe_audio
             )
 
             def _collect_hypothesis(segments_iter):
@@ -679,8 +715,32 @@ class SpeechEngine:
                             )
                 return hypothesis_segments, hypothesis_words
 
-            segments_iter, info = model.transcribe(transcribe_audio, **kwargs)
+            primary_decode_started = time.perf_counter()
+            segments_iter, info = model.transcribe(model_audio, **kwargs)
+            if speech_chunks and vad_audio_for_transcription is not None:
+                segments_iter = restore_speech_timestamps(
+                    (
+                        segment
+                        if hasattr(segment, "words")
+                        else SimpleNamespace(
+                            start=segment.start,
+                            end=segment.end,
+                            text=segment.text,
+                            words=None,
+                        )
+                        for segment in segments_iter
+                    ),
+                    speech_chunks,
+                    TARGET_SAMPLE_RATE,
+                )
             collected, primary_words = _collect_hypothesis(segments_iter)
+            logger.info(
+                "Whisper primary decode finished: language=%s audio_dur=%.2fs segments=%d elapsed_ms=%.1f",
+                decode_lang or "auto",
+                original_duration,
+                len(collected),
+                (time.perf_counter() - primary_decode_started) * 1000.0,
+            )
             collected_words = [word[:3] for word in primary_words] if use_word_timestamps else []
 
             if is_mixed_window and primary_words:
@@ -693,8 +753,31 @@ class SpeechEngine:
                 hindi_kwargs["language"] = "hi"
                 hindi_kwargs["initial_prompt"] = _HINDI_SCRIPT_ANCHOR
                 try:
-                    hindi_iter, _ = model.transcribe(transcribe_audio, **hindi_kwargs)
+                    hindi_decode_started = time.perf_counter()
+                    hindi_iter, _ = model.transcribe(model_audio, **hindi_kwargs)
+                    if speech_chunks and vad_audio_for_transcription is not None:
+                        hindi_iter = restore_speech_timestamps(
+                            (
+                                segment
+                                if hasattr(segment, "words")
+                                else SimpleNamespace(
+                                    start=segment.start,
+                                    end=segment.end,
+                                    text=segment.text,
+                                    words=None,
+                                )
+                                for segment in hindi_iter
+                            ),
+                            speech_chunks,
+                            TARGET_SAMPLE_RATE,
+                        )
                     _, hindi_words = _collect_hypothesis(hindi_iter)
+                    logger.info(
+                        "Whisper Hindi candidate decode finished: audio_dur=%.2fs words=%d elapsed_ms=%.1f",
+                        original_duration,
+                        len(hindi_words),
+                        (time.perf_counter() - hindi_decode_started) * 1000.0,
+                    )
                     selected_words, changed = _merge_mixed_hypothesis_words(
                         primary_words,
                         hindi_words,
@@ -708,12 +791,20 @@ class SpeechEngine:
                         exc_info=True,
                     )
 
-            dur_after_vad = getattr(info, "duration_after_vad", None)
-            dur_after_vad_val = (
-                round(float(dur_after_vad), 2)
-                if dur_after_vad is not None
-                else (detect_dur if use_vad and has_native_detect else None)
-            )
+            if vad_audio_for_transcription is not None:
+                # This is the exact compressed speech buffer Faster-Whisper would
+                # build after its own VAD pass.
+                dur_after_vad_val = round(
+                    float(vad_audio_for_transcription.size) / float(TARGET_SAMPLE_RATE),
+                    2,
+                )
+            else:
+                dur_after_vad = getattr(info, "duration_after_vad", None)
+                dur_after_vad_val = (
+                    round(float(dur_after_vad), 2)
+                    if dur_after_vad is not None
+                    else (detect_dur if use_vad and has_native_detect else None)
+                )
 
             if lang_arg is not None:
                 lang = lang_arg
@@ -771,7 +862,16 @@ class SpeechEngine:
             )
             return collected, lang, prob, dur_after_vad_val, collected_words, False
 
+        infer_lock_requested = time.perf_counter()
         with self._infer_lock:
+            infer_lock_wait_ms = (time.perf_counter() - infer_lock_requested) * 1000.0
+            if infer_lock_wait_ms >= 100.0 or allow_vad_fallback:
+                logger.info(
+                    "Whisper inference lock acquired: final=%s wait_ms=%.1f audio_dur=%.2fs",
+                    allow_vad_fallback,
+                    infer_lock_wait_ms,
+                    original_duration,
+                )
             (
                 segment_tuples,
                 detected_lang,

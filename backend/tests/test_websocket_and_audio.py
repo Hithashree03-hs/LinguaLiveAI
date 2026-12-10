@@ -784,7 +784,9 @@ def test_english_audio_with_weak_hindi_probability_does_not_force_hindi(
 
     segments, lang, _ = engine.transcribe_window(audio, language_hint="auto")
 
-    assert segments == [(0.0, 2.5, "English audio words")]
+    # Faster-Whisper's VAD timestamp restoration sets the segment end from the
+    # final aligned word, which is 1.8s in this fixture.
+    assert segments == [(0.0, 1.8, "English audio words")]
     assert lang == "en"
     assert [call["language"] for call in model.transcribe_calls] == ["en", "hi"]
     assert model.transcribe_calls[0]["initial_prompt"] != _HINDI_SCRIPT_ANCHOR
@@ -796,7 +798,7 @@ def test_english_audio_with_weak_hindi_probability_does_not_force_hindi(
         lambda **kwargs: ("hi", 0.88, False),
     )
     weak_segments, weak_lang, _ = engine.transcribe_window(audio, language_hint="auto")
-    assert weak_segments == [(0.0, 2.5, "English audio words")]
+    assert weak_segments == [(0.0, 1.8, "English audio words")]
     assert weak_lang == "unknown"
     assert len(model.transcribe_calls) == 4
     assert [call["language"] for call in model.transcribe_calls[2:]] == ["en", "hi"]
@@ -1045,12 +1047,14 @@ def test_auto_mixed_decode_fuses_script_candidates_by_word_timestamps(
     class DualHypothesisModel:
         def __init__(self) -> None:
             self.calls: list[dict] = []
+            self.audio_inputs: list[np.ndarray] = []
 
         def detect_language(self, audio=None, vad_filter=False):
             return "en", 0.58, [("en", 0.58), ("hi", 0.31), ("ur", 0.02)]
 
         def transcribe(self, audio_pcm, **kwargs):
             self.calls.append(kwargs)
+            self.audio_inputs.append(audio_pcm)
             chosen_words = hindi_words if kwargs.get("language") == "hi" else primary_words
             duration = len(audio_pcm) / 16000.0
             return make_segment(chosen_words), SimpleNamespace(
@@ -1059,11 +1063,13 @@ def test_auto_mixed_decode_fuses_script_candidates_by_word_timestamps(
                 duration_after_vad=min(duration, 5.0),
             )
 
-    monkeypatch.setattr(
-        speech_service,
-        "get_speech_timestamps",
-        lambda audio, opts: [{"start": 0, "end": len(audio)}],
-    )
+    vad_calls: list[tuple[int, float]] = []
+
+    def fake_vad(audio, opts):
+        vad_calls.append((len(audio), opts.max_speech_duration_s))
+        return [{"start": 0, "end": len(audio)}]
+
+    monkeypatch.setattr(speech_service, "get_speech_timestamps", fake_vad)
     monkeypatch.setattr(
         speech_service,
         "collect_chunks",
@@ -1082,6 +1088,10 @@ def test_auto_mixed_decode_fuses_script_candidates_by_word_timestamps(
     assert [call["language"] for call in model.calls] == ["en", "hi"]
     assert model.calls[0]["initial_prompt"] is None
     assert model.calls[1]["initial_prompt"] == _HINDI_SCRIPT_ANCHOR
+    assert vad_calls == [(int(5.0 * 16000), float("inf"))]
+    assert all(call["vad_filter"] is False for call in model.calls)
+    assert not any("clip_timestamps" in call for call in model.calls)
+    assert model.audio_inputs[0] is model.audio_inputs[1]
     assert all(call["task"] == "transcribe" for call in model.calls)
     assert all(call["condition_on_previous_text"] is False for call in model.calls)
     assert all(call["word_timestamps"] is True for call in model.calls)
@@ -1187,12 +1197,14 @@ def test_final_mixed_audio_tail_keeps_hindi_script_without_duplicate_words(
     class MixedTailModel:
         def __init__(self) -> None:
             self.calls: list[dict] = []
+            self.audio_inputs: list[np.ndarray] = []
 
         def detect_language(self, audio=None, vad_filter=False):
             return "en", 0.58, [("en", 0.58), ("hi", 0.31)]
 
         def transcribe(self, audio_pcm, **kwargs):
             self.calls.append(kwargs)
+            self.audio_inputs.append(audio_pcm)
             source = (
                 [("आज", 0.0, 0.32, 0.90), ("वी", 0.35, 0.58, 0.7), ("आर", 0.60, 0.86, 0.7), ("टेस्टिंग.", 0.88, 1.40, 0.72)]
                 if kwargs.get("language") == "hi"
@@ -1233,7 +1245,8 @@ def test_final_mixed_audio_tail_keeps_hindi_script_without_duplicate_words(
     assert update.full_text == "आज we are testing."
     assert update.language == "hi-en"
     assert [call["language"] for call in model.calls] == ["en", "hi"]
-    assert all(call["vad_filter"] is True for call in model.calls)
+    assert all(call["vad_filter"] is False for call in model.calls)
+    assert model.audio_inputs[0] is model.audio_inputs[1]
     assert all(call["word_timestamps"] is True for call in model.calls)
 
 
@@ -2352,8 +2365,8 @@ def test_production_multilingual_vad_and_pause_preservation(
     assert is_audio_effectively_silent(quiet_after_silence) is False
     assert is_audio_effectively_silent(np.zeros(16000, dtype=np.float32)) is True
 
-    # 3. Hindi decoding uses Devanagari+English script anchor, safe repetition guards,
-    # unchopped detect_language on brief VAD snippet, and retries when VAD leaves <0.5s
+    # 3. Hindi decoding reuses the detected VAD clip, uses the script anchor and
+    # safe repetition guards, and retries without VAD when the clip is too short.
     class PartialVadAndHindiModel:
         def __init__(self) -> None:
             self.detect_lengths: list[int] = []
@@ -2365,8 +2378,8 @@ def test_production_multilingual_vad_and_pause_preservation(
 
         def transcribe(self, audio_pcm, **kwargs):
             self.transcribe_calls.append(kwargs)
-            if kwargs.get("vad_filter"):
-                # Simulate VAD stripping most of speech down to 0.25s with 0 segments
+            if len(audio_pcm) < 10000:
+                # Simulate a too-short cached VAD clip that produces no usable text.
                 return [], SimpleNamespace(
                     language="hi",
                     language_probability=0.88,
@@ -2402,6 +2415,8 @@ def test_production_multilingual_vad_and_pause_preservation(
     assert fake_m.transcribe_calls[0]["condition_on_previous_text"] is False
     assert fake_m.transcribe_calls[0]["no_repeat_ngram_size"] == 6
     assert fake_m.transcribe_calls[0]["repetition_penalty"] == pytest.approx(1.02)
+    assert fake_m.transcribe_calls[0]["vad_filter"] is False
+    assert "clip_timestamps" not in fake_m.transcribe_calls[0]
     assert fake_m.transcribe_calls[1]["vad_filter"] is False
     assert lang == "hi"
     assert segs == [(0.0, 2.0, "नमस्ते, यह test सही है")]
